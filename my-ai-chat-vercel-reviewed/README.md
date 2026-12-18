@@ -18,6 +18,7 @@
 - `gemini-4-argon`：low、medium、high
 - `gemini-4-hydrogen`：low、medium、high、xhigh
 - `gemini-4-neon`：low、medium、high、xhigh。官方默认为 high，未选择档位时仍不在请求里写死。
+- `gemini-helium`：minimal、low、medium、high、xhigh。官方默认为 high；单次同步输出上限按 65,536 计，应用不实现超过该值的 long decode。未选择档位时仍不在请求里写死。
 
 未选择档位时不写 `thinkingLevel`，也不写 `thinkingBudget`。不支持的档位返回 `INVALID_REQUEST`，不会被改写成另一个具体档。
 

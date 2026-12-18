@@ -60,6 +60,10 @@ export const CURATED_MODELS = Object.freeze([
     id: 'gemini-4-neon', name: 'Gemini 4 Neon', description: 'Coding, reasoning, and science · Stable', stage: 'stable',
     source: 'curated', capabilities: curatedCapabilities(['low', 'medium', 'high', 'xhigh']),
   },
+  {
+    id: 'gemini-helium', name: 'Gemini Helium', description: 'High-volume coding and documents · Stable', stage: 'stable',
+    source: 'curated', capabilities: curatedCapabilities(['minimal', 'low', 'medium', 'high', 'xhigh']),
+  },
 ]);
 export const MODELS = CURATED_MODELS;
 export const DEFAULT_MODEL = CURATED_MODELS[0].id;

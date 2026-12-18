@@ -19,6 +19,7 @@ const expected = [
   ['gemini-4-argon', 'stable', ['low', 'medium', 'high']],
   ['gemini-4-hydrogen', 'stable', ['low', 'medium', 'high', 'xhigh']],
   ['gemini-4-neon', 'stable', ['low', 'medium', 'high', 'xhigh']],
+  ['gemini-helium', 'stable', ['minimal', 'low', 'medium', 'high', 'xhigh']],
 ];
 const testEnv = { GEMINI_API_KEY: 'unit-test-sentinel-not-a-key' };
 
@@ -59,6 +60,7 @@ test('Gemini 4 accepts only its curated thinking levels and never substitutes an
   const carbon = modelMetadata('gemini-4-carbon');
   const argon = modelMetadata('gemini-4-argon');
   const hydrogen = modelMetadata('gemini-4-hydrogen');
+  const neon = modelMetadata('gemini-4-neon');
   assert.equal(carbon.capabilities.samplingOverrides, false);
   assert.equal(argon.capabilities.outputTokenLimit, 65536);
   assert.equal(hydrogen.capabilities.outputTokenLimit, 65536);
@@ -73,6 +75,7 @@ test('Gemini 4 accepts only its curated thinking levels and never substitutes an
     [carbon, 'xhigh'], [carbon, 'minimal'],
     [argon, 'xhigh'], [argon, 'minimal'],
     [hydrogen, 'minimal'],
+    [neon, 'minimal'],
   ]) {
     assert.throws(() => validateGenerationSettings({ thinkingLevel: level }, model.id), /INVALID_REQUEST/);
   }

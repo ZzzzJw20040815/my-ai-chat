@@ -593,6 +593,75 @@ test('Chrome exercises original UI, both providers, search, and continuation aga
     assert.equal(neonCall.body.generationConfig.thinkingConfig.thinkingLevel, 'XHIGH');
     assert.equal(JSON.stringify(neonCall.body).includes('thinkingBudget'), false);
     assert.deepEqual(neonCall.body.tools, [{ googleSearch: {} }]);
+
+    const heliumMenu = await browser.evaluate(`(() => {
+      document.querySelector('#modelButton').click();
+      const option = document.querySelector('[data-model="gemini-helium"]');
+      return {
+        text: option?.textContent || '',
+        auto: Boolean(option?.querySelector('.model-source-badge')),
+        channel: document.querySelector('#apiChannelToolbar').value,
+      };
+    })()`);
+    assert.match(heliumMenu.text, /Gemini Helium/);
+    assert.equal(heliumMenu.auto, false);
+    assert.equal(heliumMenu.channel, 'vertex');
+    await browser.evaluate(`document.querySelector('[data-model="gemini-helium"]').click()`);
+    await waitFor(() => browser.evaluate(`document.querySelector('#currentModel').textContent === 'Gemini Helium'`));
+    await browser.evaluate(`(() => {
+      document.querySelector('#thinkingMode').click();
+      const minimal = document.querySelector('#thinkingMenu [data-thinking-level="minimal"]');
+      if (!minimal) throw new Error('minimal thinking control missing for Gemini Helium');
+      minimal.click();
+    })()`);
+    await waitFor(() => browser.evaluate(`document.querySelector('#thinkingModeLabel').textContent === 'Minimal'`));
+    const heliumLayout = await browser.evaluate(`({
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      model: document.querySelector('#currentModel').textContent,
+      channel: document.querySelector('#apiChannelToolbar').value,
+      thinking: document.querySelector('#thinkingModeLabel').textContent,
+    })`);
+    assert.equal(heliumLayout.model, 'Gemini Helium');
+    assert.equal(heliumLayout.channel, 'vertex');
+    assert.equal(heliumLayout.thinking, 'Minimal');
+    assert.ok(heliumLayout.overflow <= 1, JSON.stringify(heliumLayout));
+    await browser.shot('helium-vertex-375.png');
+    const heliumCount = await sendText('Helium 请求');
+    await waitFor(() => see('回复：Helium 请求'));
+    const heliumPayload = await waitFor(() => app.chatPayloads.length > heliumCount && lastPayload('Helium 请求'));
+    assert.equal(heliumPayload.model, 'gemini-helium');
+    assert.equal(heliumPayload.apiChannel, 'vertex');
+    assert.equal(heliumPayload.settings.thinkingLevel, 'minimal');
+    const heliumCall = lastModel();
+    assert.match(heliumCall.url, /^https:\/\/aiplatform\.googleapis\.com\/v1beta1\/projects\/vertex-proj\/locations\/global\/publishers\/google\/models\/gemini-helium:streamGenerateContent\?alt=sse$/);
+    assert.equal(heliumCall.body.generationConfig.thinkingConfig.thinkingLevel, 'MINIMAL');
+    assert.equal(JSON.stringify(heliumCall.body).includes('thinkingBudget'), false);
+    assert.equal(heliumCall.apiKey, null);
+    assert.equal(heliumCall.authorization, `Bearer ${ACCESS}`);
+
+    await browser.evaluate(`(() => {
+      document.querySelector('#modelButton').click();
+      document.querySelector('[data-model="gemini-4-hydrogen"]').click();
+    })()`);
+    await waitFor(() => browser.evaluate(`document.querySelector('#currentModel').textContent === 'Gemini 4 Hydrogen' && document.querySelector('#thinkingModeLabel').textContent === '默认'`));
+    const hydrogenMenu = await browser.evaluate(`(() => {
+      document.querySelector('#thinkingMode').click();
+      return [...document.querySelectorAll('#thinkingMenu [data-thinking-level]')].map(button => button.dataset.thinkingLevel);
+    })()`);
+    assert.equal(hydrogenMenu.includes('minimal'), false);
+    assert.deepEqual(hydrogenMenu, ['default', 'low', 'medium', 'high', 'xhigh']);
+    await browser.evaluate(`document.querySelector('#thinkingMenu [data-thinking-level="default"]').click()`);
+
+    await browser.evaluate(`(() => {
+      document.querySelector('#modelButton').click();
+      document.querySelector('[data-model="gemini-4-neon"]').click();
+    })()`);
+    await waitFor(() => browser.evaluate(`document.querySelector('#currentModel').textContent === 'Gemini 4 Neon'`));
+    await browser.evaluate(`(() => {
+      document.querySelector('#thinkingMode').click();
+      document.querySelector('#thinkingMenu [data-thinking-level="xhigh"]').click();
+    })()`);
+    await waitFor(() => browser.evaluate(`document.querySelector('#thinkingModeLabel').textContent === 'Extra High'`));
     await browser.viewport(1280, 800);
 
     await browser.evaluate(`document.querySelector('[data-story-runtime-action="prepare_story"]').click()`);
