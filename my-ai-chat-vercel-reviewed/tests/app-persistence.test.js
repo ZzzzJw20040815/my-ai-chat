@@ -310,7 +310,7 @@ test('new chat lifecycle persists across refresh/reopen without duplicating demo
     const chat = (await loadChats(indexedDB)).find(item => !item.demo && item.messages[0]?.content === 'Chat B marker');
     return chat?.messages.at(-1)?.role === 'assistant' && chat.messages.at(-1).status === 'complete' ? chat : null;
   });
-  assert.match(chatB.title, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(chatB.title, 'Chat B marker');
   const chatButtons = [...document.querySelectorAll('.chat-item')];
   chatButtons.find(button => button.dataset.chatId === firstChat.id).click();
   chatButtons.find(button => button.dataset.chatId === chatB.id).click();
@@ -323,7 +323,7 @@ test('new chat lifecycle persists across refresh/reopen without duplicating demo
   assert.equal(restored.filter(chat => chat.demo).length, 1);
   assert.equal(restored.filter(chat => !chat.demo).length, 2);
   const userChat = restored.find(chat => chat.messages.some(message => message.content === '请记住测试代码 7263。'));
-  assert.match(userChat.title, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(userChat.title, '请记住测试代码 7263。');
   assert.equal(userChat.model, 'gemini-3.1-pro-preview');
   assert.ok(userChat.messages.some(message => message.content.includes('刚才')));
   assert.equal(document.querySelector('.chat-heading h1').textContent, chatB.title);

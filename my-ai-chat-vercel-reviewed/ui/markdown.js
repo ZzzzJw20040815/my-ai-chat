@@ -39,8 +39,14 @@ function normalizeCjkEmphasis(markdown) {
   }).join('');
 }
 
+const purifiers = new WeakMap();
+function purifierFor(win) {
+  if (!purifiers.has(win)) purifiers.set(win, createDOMPurify(win));
+  return purifiers.get(win);
+}
+
 export function renderMarkdown(text, win = window) {
-  const purifier = createDOMPurify(win);
+  const purifier = purifierFor(win);
   const renderer = new marked.Renderer();
   // Model-provided raw HTML is shown as text, never interpreted.
   renderer.html = ({ text }) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');

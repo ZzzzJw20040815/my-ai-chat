@@ -11,6 +11,7 @@ import {
   contextFor,
   ensureBranchLineage,
   formatLocalChatTitle,
+  assistantVariants,
   selectUserChild,
   uniqueId,
   userSiblingTurns,
@@ -19,6 +20,7 @@ import {
 } from './state.js';
 import {
   CANONICAL_DEMO_ID,
+  deleteChat,
   deleteStyleReference,
   deleteWallpaperAsset,
   loadOrSeedChats,
@@ -33,6 +35,8 @@ import {
 import { renderMarkdown } from './markdown.js';
 import { mountSearchSuggestion, storedWebSearchFields, webSearchMarkup } from '../shared/web-search.js';
 import { consumeStream } from './stream.js';
+import { createStreamRenderer, patchHtml } from './stream-render.js';
+import { chatMatches, groupedHistory, historyGroup, titleFromMessage } from './history.js';
 import { loadGlobalSettings, requestSettings, resetGlobalSettings, saveGlobalSettings, thinkingLevelForModel } from './settings.js';
 import { applyMobileDisplayPreferences } from './mobile-display.js';
 import { SettingsCodeError, createSettingsCode, parseSettingsCode } from './settings-code.js';
@@ -68,6 +72,13 @@ import {
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const escapeHtml = value => String(value).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+const STREAM_SAVE_INTERVAL_MS = 2000;
+const STARTER_PROMPTS = Object.freeze([
+  { label: 'Explain a concept', prompt: 'Explain this in plain terms, with one concrete example: ' },
+  { label: 'Review my code', prompt: 'Review this code for bugs, edge cases and readability:\n\n' },
+  { label: 'Improve my writing', prompt: 'Make this clearer and tighter without changing my voice:\n\n' },
+  { label: 'Compare options', prompt: 'Compare these options and recommend one, with the trade-offs: ' },
+]);
 const ACTIVE_CHAT_STORAGE_KEY = 'my-ai-chat-active-chat-id';
 const chats = new Map();
 function createDemoChats() {
@@ -78,11 +89,11 @@ function createDemoChats() {
     chat.createdAt = new Date(seedTime + index).toISOString();
     chat.updatedAt = chat.createdAt;
     chat.title = data.title; chat.demo = true; chat.titleInitialized = true;
-    chat.group = data.subtitle.startsWith('Yesterday') ? 'Yesterday' : 'Today';
     chat.messages = data.messages.map(item => createMessage(item.role, item.text, DEFAULT_MODEL));
     return chat;
   });
 }
+let renamingChatId = null;
 let activeChat, generation = null, editingId = null, editDraft = null, toastTimer, storageWarningShown = false;
 let wallpaperRecord = null, wallpaperBusy = false;
 let dataTransferBusy = false, persistenceRequestBusy = false;
@@ -109,6 +120,7 @@ const conversation = $('#conversation'), input = $('#messageInput');
 const wallpaperPresenter = createWallpaperPresenter({ conversation, preview: $('#wallpaperPreview') });
 const sendIcon = $('#sendButton').innerHTML;
 const mobile = matchMedia('(max-width: 819px)');
+const touchKeyboard = matchMedia('(hover: none) and (pointer: coarse)');
 let storyPanelExpanded = !mobile.matches;
 const current = () => chats.get(activeChat);
 
@@ -131,28 +143,87 @@ async function persistChat(chat) {
   }
 }
 function renderHistory() {
-  const term = $('#chatSearch').value.trim().toLowerCase();
-  for (const section of $$('.history-section:not(.folders-section)')) section.remove();
-  for (const group of ['Today', 'Yesterday']) {
+  const term = $('#chatSearch').value.trim().toLowerCase(), list = $('.history-scroll');
+  const groups = groupedHistory([...chats.values()].filter(chat => chatMatches(chat, term)));
+  list.replaceChildren(...groups.map(([label, items]) => {
     const section = document.createElement('section'); section.className = 'history-section';
-    section.innerHTML = '<div class="section-label">' + group + '</div>';
-    for (const chat of [...chats.values()].filter(c => c.group === group).reverse()) {
-      const button = document.createElement('button');
-      button.className = 'history-item chat-item' + (chat.id === activeChat ? ' active' : '');
-      button.dataset.chatId = chat.id; button.setAttribute('aria-current', chat.id === activeChat ? 'true' : 'false');
-      button.hidden = !chat.title.toLowerCase().includes(term);
-      button.innerHTML = '<span class="chat-title">' + escapeHtml(chat.title) + '</span>';
-      button.addEventListener('click', () => selectChat(chat.id));
-      section.append(button);
-    }
-    $('.history-scroll').append(section);
-  }
-  if (![...chats.values()].some(c => c.title.toLowerCase().includes(term))) {
+    section.innerHTML = '<div class="section-label">' + label + '</div>';
+    section.append(...items.map(historyRow));
+    return section;
+  }));
+  if (!groups.length) {
     const empty = document.createElement('p'); empty.className = 'search-empty'; empty.textContent = 'No chats found';
-    $('.history-scroll').append(empty);
+    list.append(empty);
   }
-  $$('.search-empty').slice(0, -1).forEach(el => el.remove());
-  if (!term || [...chats.values()].some(c => c.title.toLowerCase().includes(term))) $$('.search-empty').forEach(el => el.remove());
+}
+function historyRow(chat) {
+  const row = document.createElement('div'), active = chat.id === activeChat;
+  row.className = 'history-row' + (active ? ' active' : '');
+  if (renamingChatId === chat.id) {
+    const field = document.createElement('input');
+    field.className = 'rename-input'; field.value = chat.title; field.maxLength = 120; field.setAttribute('aria-label', 'Chat title');
+    const finish = save => {
+      if (renamingChatId !== chat.id) return;
+      renamingChatId = null;
+      const title = field.value.trim();
+      if (save && title && title !== chat.title) {
+        chat.title = title; chat.titleInitialized = true; void persistChat(chat);
+        if (chat.id === activeChat) renderConversation();
+      }
+      renderHistory();
+    };
+    field.addEventListener('blur', () => finish(true));
+    field.addEventListener('keydown', event => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') { event.preventDefault(); finish(true); }
+      if (event.key === 'Escape') { event.stopPropagation(); finish(false); }
+    });
+    row.append(field);
+    return row;
+  }
+  const button = document.createElement('button');
+  button.className = 'history-item chat-item' + (active ? ' active' : '');
+  button.dataset.chatId = chat.id; button.setAttribute('aria-current', String(active));
+  button.innerHTML = '<span class="chat-title">' + escapeHtml(chat.title) + '</span>';
+  button.addEventListener('click', () => selectChat(chat.id));
+  const more = document.createElement('button');
+  more.className = 'chat-more'; more.type = 'button'; more.innerHTML = icons.more;
+  more.setAttribute('aria-label', 'Options for ' + chat.title); more.setAttribute('aria-haspopup', 'menu');
+  more.addEventListener('click', () => openChatMenu(chat.id, more));
+  row.append(button, more);
+  return row;
+}
+function closeChatMenu() { hideSurfaceMenu($('#chatMenu')); }
+function openChatMenu(chatId, anchor) {
+  const menu = $('#chatMenu');
+  menu.dataset.chatId = chatId;
+  menu.innerHTML = '<button type="button" role="menuitem" data-chat-command="rename">Rename</button>' +
+    '<button type="button" role="menuitem" class="danger-text" data-chat-command="delete"' +
+    (generation?.chatId === chatId || storyMemoryBusy ? ' disabled' : '') + '>Delete</button>';
+  showSurfaceMenu(menu);
+  if (mobile.matches) return;
+  const rect = anchor.getBoundingClientRect(), height = menu.getBoundingClientRect().height;
+  menu.style.left = rect.left + 'px';
+  menu.style.top = Math.min(rect.bottom + 4, window.innerHeight - height - 10) + 'px';
+  $('button', menu).focus();
+}
+function renameChat(chatId) {
+  renamingChatId = chatId; renderHistory();
+  const field = $('.rename-input'); field?.focus(); field?.select();
+}
+async function removeChat(chatId) {
+  const chat = chats.get(chatId);
+  if (!chat || generation?.chatId === chatId || storyMemoryBusy) return;
+  if (!window.confirm('Delete “' + chat.title + '”?\n\nThis removes the chat and its Story Memory from this device. It cannot be undone.')) return;
+  try { await deleteChat(chatId); }
+  catch { toast('This chat could not be deleted. Please try again.'); return; }
+  storyMemorySnapshots = storyMemorySnapshots.filter(snapshot => snapshot.chatId !== chatId);
+  storyMemoryFailures.delete(chatId);
+  if (chatId === activeChat) {
+    const next = groupedHistory([...chats.values()].filter(item => item.id !== chatId))[0]?.[1][0];
+    if (next) selectChat(next.id); else await newChat();
+  }
+  chats.delete(chatId); renderHistory(); toast('Chat deleted');
 }
 function action(action, label, icon, selected = false, disabled = false) {
   return '<button class="action-button' + (selected ? ' active' : '') + '" data-action="' + action + '" aria-label="' + label + '" title="' + label + '"' +
@@ -265,14 +336,19 @@ function storyRuntimeHtml(chat) {
     continueButton +
     '<button class="small-button" type="button" data-open-runtime-menu' + (continuation.action ? '' : ' disabled') + ' aria-haspopup="menu" aria-expanded="false">故事操作</button></div>';
 }
+function starterHtml() {
+  return '<div class="starters">' + STARTER_PROMPTS.map((item, index) =>
+    '<button type="button" data-starter="' + index + '">' + escapeHtml(item.label) + '</button>').join('') + '</div>';
+}
 function renderConversation(bottom = false) {
   const chat = current(), saved = conversation.scrollTop;
   const memory = applicableStoryMemory(chat, storyMemorySnapshots);
   const memoryDisabled = storyMemoryBusy || !!generation || !currentStoryAnchor(chat);
   conversation.innerHTML = '<div class="conversation-inner"><div class="chat-heading"><p class="eyebrow">' +
-    escapeHtml(chat.demo ? 'Demo conversation · ' + modelName(chat.model) : chat.group + ' · ' + modelName(chat.model)) +
+    escapeHtml((chat.demo ? 'Demo conversation' : historyGroup(chat.updatedAt)) + ' · ' + modelName(chat.model)) +
     '</p><h1>' + escapeHtml(chat.messages.length ? chat.title : 'What would you like to explore?') +
-    '</h1>' + storyRuntimeHtml(chat) + storyPanelHtml(memory, memoryDisabled) + '</div><div class="messages"></div></div>';
+    '</h1>' + storyRuntimeHtml(chat) + storyPanelHtml(memory, memoryDisabled) + '</div><div class="messages"></div>' +
+    (chat.messages.length ? '' : starterHtml()) + '</div>';
   for (const message of visibleConversationPath(chat).filter(message => !isRuntimeControlMessage(message) || isVisibleRuntimeControlMessage(message))) {
     const article = document.createElement('article'); article.className = 'message ' + message.role;
     article.dataset.messageId = message.id; article.innerHTML = messageHtml(message);
@@ -381,6 +457,7 @@ function updateMessage(chatId, message) {
   if (activeChat !== chatId) return;
   const nearBottom = shouldFollowStreaming(conversation);
   const element = $('[data-message-id="' + message.id + '"]');
+  streamRenderer.cancel();
   if (element) {
     element.innerHTML = messageHtml(message);
     mountSearchSuggestions(element);
@@ -388,6 +465,16 @@ function updateMessage(chatId, message) {
   if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
   syncScrollToBottomButton();
 }
+// While a reply streams, only its text changes. Leaving the rest of the message alone keeps its buttons clickable.
+const streamRenderer = createStreamRenderer((chatId, message) => {
+  if (activeChat !== chatId) return;
+  const content = $('[data-message-id="' + message.id + '"] .message-content');
+  if (!content) return;
+  const follow = shouldFollowStreaming(conversation);
+  patchHtml(content, renderMarkdown(activeAssistantVariant(message).content));
+  if (follow) conversation.scrollTop = conversation.scrollHeight;
+  syncScrollToBottomButton();
+});
 function syncComposer() {
   const active = generation?.chatId === activeChat;
   $('#sendButton').type = active ? 'button' : 'submit';
@@ -426,7 +513,7 @@ function selectChat(id) {
   closeRegenerateMenu(); closeRuntimeMenu(); closeStoryMenu();
   rememberActiveChat(activeChat);
   closeSidebar(); syncModel(); syncComposer(); renderHistory(); renderConversation();
-  conversation.scrollTop = current().scrollTop;
+  conversation.scrollTop = current().scrollTop ?? conversation.scrollHeight;
 }
 async function newChat() {
   const chat = createChat(availableDefaultModel(globalSettings.defaultModel, modelCatalog)); chats.set(chat.id, chat); $('#chatSearch').value = '';
@@ -632,7 +719,8 @@ async function generate(chat, user, existingTurn = null, existingVariant = null,
     const systemInstruction = systemInstructionWithContinuationAnchor(settings.systemInstruction, user.content, previousVariant);
     if (systemInstruction !== settings.systemInstruction) settings = { ...settings, systemInstruction };
   }
-  let readerResponse;
+  let readerResponse, lastSaved = Date.now();
+  $('#replyStatus').textContent = 'Generating reply';
   try {
     readerResponse = await fetch('/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -662,7 +750,13 @@ async function generate(chat, user, existingTurn = null, existingVariant = null,
     await consumeStream(readerResponse, event => {
       if (job.abort.signal.aborted) return;
       if (event.type === 'start') variant.status = 'generating';
-      if (event.type === 'delta') { variant.status = 'generating'; variant.content += event.text; }
+      if (event.type === 'delta') {
+        const first = !variant.content;
+        variant.status = 'generating'; variant.content += event.text;
+        // Save as we go, so a reload or crash keeps the partial reply.
+        if (Date.now() - lastSaved > STREAM_SAVE_INTERVAL_MS) { lastSaved = Date.now(); void persistChat(chat); }
+        if (!first) { streamRenderer.schedule(chat.id, assistant); return; }
+      }
       if (event.type === 'error') { variant.status = 'error'; variant.error = event.message; }
       if (event.type === 'done') {
         variant.status = 'complete';
@@ -681,7 +775,8 @@ async function generate(chat, user, existingTurn = null, existingVariant = null,
     if (generation === job) generation = null;
     updateMessage(chat.id, assistant);
     syncComposer();
-    if (activeChat === chat.id) renderConversation();
+    $('#replyStatus').textContent = variant.status === 'complete' ? 'Reply complete' : variant.status === 'stopped' ? 'Reply stopped' : 'Reply failed';
+    if (activeChat === chat.id) renderConversation(shouldFollowStreaming(conversation));
     await persistChat(chat);
   }
 }
@@ -951,26 +1046,35 @@ $('#composerForm').addEventListener('submit', async event => {
   chat.messages.push(user);
   selectUserChild(chat, user.id);
   if (!chat.demo && chat.titleInitialized === false && chat.messages.length === 1) {
-    chat.title = formatLocalChatTitle(user.createdAt);
+    chat.title = titleFromMessage(user.content) || formatLocalChatTitle(user.createdAt);
     chat.titleInitialized = true;
   }
+  chat.updatedAt = user.createdAt;
   chat.draft = ''; input.value = ''; renderHistory(); renderConversation(true); syncComposer();
   await persistChat(chat); void generate(chat, user);
 });
 $('#sendButton').addEventListener('click', () => { if (generation?.chatId === activeChat) stopGeneration(); });
 input.addEventListener('input', () => { current().draft = input.value; syncComposer(); });
 input.addEventListener('keydown', event => {
+  // Touch keyboards have no Shift+Enter, so there Return adds a line and the button sends.
+  if (touchKeyboard.matches) return;
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault(); if (!generation) $('#composerForm').requestSubmit();
   }
 });
 $('#newChatButton').addEventListener('click', () => void newChat());
-$('#chatSearch').addEventListener('input', renderHistory);
-$('#foldersToggle').addEventListener('click', () => {
-  const expanded = $('#foldersToggle').getAttribute('aria-expanded') === 'true';
-  $('#foldersToggle').setAttribute('aria-expanded', String(!expanded)); $('#folderList').classList.toggle('collapsed', expanded);
+$('#mobileNewChat').addEventListener('click', () => {
+  // An untouched chat is already a new one; do not pile up empties.
+  if (current().messages.length) void newChat(); else input.focus();
 });
-$$('.folder-item').forEach(b => b.addEventListener('click', () => toast('Demo folder · organization is not connected yet')));
+$('#chatSearch').addEventListener('input', renderHistory);
+$('#chatMenu').addEventListener('click', event => {
+  const command = event.target.closest('[data-chat-command]')?.dataset.chatCommand;
+  if (!command) return;
+  const { chatId } = $('#chatMenu').dataset;
+  closeChatMenu();
+  if (command === 'rename') renameChat(chatId); else void removeChat(chatId);
+});
 $('#modelButton').addEventListener('click', () => setModelMenu(!$('#modelMenu').classList.contains('open'), true));
 $('#modelMenu').addEventListener('click', event => {
   const option = event.target.closest('[data-model]');
@@ -988,12 +1092,13 @@ document.addEventListener('click', event => {
   if (!event.target.closest('.thinking-control')) closeThinkingMenu();
   if (!mobile.matches && !event.target.closest('#regenerateMenu') && !event.target.closest('[data-action="regenerate"]')) closeRegenerateMenu();
   if (!mobile.matches && !event.target.closest('#runtimeMenu') && !event.target.closest('[data-open-runtime-menu]')) closeRuntimeMenu();
+  if (!mobile.matches && !event.target.closest('#chatMenu') && !event.target.closest('.chat-more')) closeChatMenu();
 });
 $('#openSidebar').addEventListener('click', openSidebar);
 $('#closeSidebar').addEventListener('click', () => closeSidebar(true));
 $('#mobileScrim').addEventListener('click', () => closeSidebar(true));
 mobile.addEventListener('change', event => {
-  closeSidebar(); closeRegenerateMenu(); closeRuntimeMenu(); closeStoryMenu(); storyPanelExpanded = !event.matches; renderConversation();
+  closeSidebar(); closeRegenerateMenu(); closeRuntimeMenu(); closeStoryMenu(); closeChatMenu(); storyPanelExpanded = !event.matches; renderConversation();
 });
 $('#settingsButton').addEventListener('click', () => { closeSidebar(); closeRegenerateMenu(); closeRuntimeMenu(); closeStoryMenu(); syncSettingsUi(); $('#settingsDialog').showModal(); });
 $('#settingsDialog').addEventListener('close', () => { if (mobile.matches) $('#openSidebar').focus(); });
@@ -1275,6 +1380,12 @@ async function copy(text) {
   catch { toast('Clipboard unavailable. Please select and copy the text.'); }
 }
 conversation.addEventListener('click', async event => {
+  const starter = event.target.closest('[data-starter]');
+  if (starter) {
+    input.value = STARTER_PROMPTS[starter.dataset.starter].prompt; current().draft = input.value;
+    syncComposer(); input.focus(); input.setSelectionRange(input.value.length, input.value.length);
+    return;
+  }
   const runtimeAction = event.target.closest('[data-story-runtime-action]');
   if (runtimeAction) { void runStoryRuntimeAction(runtimeAction.dataset.storyRuntimeAction); return; }
   const runtimeMenuTrigger = event.target.closest('[data-open-runtime-menu]');
@@ -1361,6 +1472,7 @@ conversation.addEventListener('input', event => {
 });
 document.addEventListener('keydown', event => {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k' && !$('#settingsDialog').open) { event.preventDefault(); void newChat(); }
+  if (event.key === 'Escape' && !$('#chatMenu').hidden) { closeChatMenu(); return; }
   if (event.key === 'Escape') { closeSidebar(true); setModelMenu(false); closeRegenerateMenu(true); closeRuntimeMenu(true); closeStoryMenu(true); }
   if (event.key === 'Tab' && mobile.matches && $('#sidebar').classList.contains('open')) {
     const controls = $$('button:not([disabled]),input', $('#sidebar')).filter(el => el.getClientRects().length);
@@ -1394,7 +1506,7 @@ $('#storyMenu').addEventListener('click', event => {
   if (actionButton) void runStoryRuntimeAction(actionButton.dataset.storyRuntimeAction);
 });
 $('#sheetScrim').addEventListener('click', () => {
-  closeRegenerateMenu(); closeRuntimeMenu(); closeStoryMenu();
+  closeChatMenu(); closeRegenerateMenu(); closeRuntimeMenu(); closeStoryMenu();
 });
 conversation.addEventListener('scroll', syncScrollToBottomButton, { passive: true });
 $('#scrollToBottom').addEventListener('click', () => {
@@ -1406,7 +1518,10 @@ window.visualViewport?.addEventListener('resize', () => { repositionActiveSurfac
 window.visualViewport?.addEventListener('scroll', () => { repositionActiveSurfaceMenu(); keepEditControlsVisible(); });
 new ResizeObserver(() => {
   const composerHeight = Math.ceil($('.composer-dock').getBoundingClientRect().height);
+  const follow = shouldFollowStreaming(conversation);
   conversation.style.paddingBottom = composerHeight + 28 + 'px';
+  $('#toast').style.setProperty('--composer-height', composerHeight + 'px');
+  if (follow) conversation.scrollTop = conversation.scrollHeight;
   $('#scrollToBottom').style.bottom = 'calc(' + (composerHeight + 14) + 'px + env(safe-area-inset-bottom, 0px))';
   syncScrollToBottomButton();
 }).observe($('.composer-dock'));
@@ -1419,7 +1534,14 @@ async function initializeApp() {
     initialChats = createDemoChats();
     setTimeout(() => toast('Local storage is unavailable. This session will remain in memory only.'), 0);
   }
-  for (const chat of initialChats) chats.set(chat.id, ensureBranchLineage(chat));
+  for (const chat of initialChats) {
+    chats.set(chat.id, ensureBranchLineage(chat));
+    if (!chat.demo) chat.scrollTop = null; // Reopen at the latest message.
+    // Nothing can still be generating after a reload, so offer Retry instead of an endless spinner.
+    for (const message of chat.messages) for (const variant of assistantVariants(message)) {
+      if (['sending', 'generating'].includes(variant.status)) variant.status = 'stopped';
+    }
+  }
   try { storyMemorySnapshots = await loadStoryMemories(); storyMemoryLoaded = true; }
   catch { storyMemorySnapshots = []; storyMemoryLoaded = false; }
   try { styleReferences = await loadStyleReferences(); }
@@ -1441,7 +1563,7 @@ async function initializeApp() {
   } catch {
     setTimeout(() => toast('Wallpaper could not be restored from this device.'), 0);
   }
-  setTheme(theme); closeSidebar(); syncModel(); renderHistory(); renderConversation(); syncComposer();
+  setTheme(theme); closeSidebar(); syncModel(); renderHistory(); renderConversation(!current().demo); syncComposer();
   syncSettingsUi();
   void refreshStoragePersistence();
   void modelCatalog.autoRefresh().then(result => {

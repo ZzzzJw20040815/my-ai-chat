@@ -110,7 +110,7 @@ test('display preferences never emulate browser zoom or alter breakpoint semanti
   assert.doesNotMatch(preferenceCss, /(?:^|[;{])\s*zoom\s*:/m);
   assert.doesNotMatch(preferenceCss, /transform\s*:\s*scale\(/);
   assert.match(desktopCss, /\.search-box input\s*\{[^}]*font-size:\s*14px/);
-  assert.match(html, /<meta name="viewport" content="width=device-width, initial-scale=1\.0, interactive-widget=resizes-content"/);
+  assert.match(html, /<meta name="viewport" content="width=device-width, initial-scale=1\.0, interactive-widget=resizes-content, viewport-fit=cover"/);
   assert.doesNotMatch(html, /maximum-scale|user-scalable/i);
   assert.equal((css.match(/@media \(max-width: 520px\)/g) || []).length >= 1, true);
 });
