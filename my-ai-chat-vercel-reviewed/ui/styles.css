@@ -765,7 +765,7 @@ html[data-theme="light"] .chat-menu button.danger-text { color: #b43b3b; }
   .topbar .icon-button { flex: none; }
   .topbar-actions { gap: 4px; }
   .composer-left { min-width: 0; flex: 1; }
-  .thinking-control { flex: 1 1 auto; }
+  .thinking-control { flex: 0 1 auto; }
   .composer-note { font-size: 10px; }
   .setting-row { align-items: flex-start; flex-direction: column; gap: var(--mobile-setting-row-gap); padding: var(--mobile-setting-row-padding) 0; }
   .wallpaper-controls { width: 100%; justify-items: stretch; }

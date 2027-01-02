@@ -77,6 +77,11 @@ test('each request edits the picture that is showing, through retries, versions,
   await openApp(indexedDB, storage, server.fetch);
   $('#newChatButton').click();
   assert.equal($('#imageMode').getAttribute('aria-pressed'), 'false');
+  for (const id of ['#imageMode', '#imageBaseToggle']) {
+    const press = new window.Event('mousedown', { bubbles: true, cancelable: true });
+    $(id).dispatchEvent(press);
+    assert.equal(press.defaultPrevented, true, id + ' must not take focus from the message box');
+  }
   $('#imageMode').click();
   assert.equal($('#imageMode').getAttribute('aria-pressed'), 'true');
   assert.equal($('#imageBase').hidden, true);

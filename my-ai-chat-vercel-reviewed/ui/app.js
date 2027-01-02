@@ -1136,6 +1136,8 @@ $('#composerForm').addEventListener('submit', async event => {
 });
 $('#sendButton').addEventListener('click', () => { if (generation?.chatId === activeChat) stopGeneration(); });
 input.addEventListener('input', () => { current().draft = input.value; syncComposer(); });
+// The phone composer folds when it loses focus, which would move these buttons away from under the tap.
+for (const button of [$('#imageMode'), $('#imageBaseToggle')]) button.addEventListener('mousedown', event => event.preventDefault());
 $('#imageMode').addEventListener('click', () => {
   const chat = current();
   chat.imageMode = !imageModeOn(chat); chat.imageFresh = false;
