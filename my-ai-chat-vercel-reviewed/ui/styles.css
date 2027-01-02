@@ -271,7 +271,7 @@ svg {
 .attach-files svg { width: 18px; height: 18px; }
 .attach-files:focus-visible, .pending-files button:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }
 .pending-files { margin: 0 2px 9px; }
-.pending-files ul { display: flex; gap: 10px; margin: 0; padding: 6px 6px 2px 0; overflow-x: auto; list-style: none; }
+.pending-files ul { display: flex; gap: 10px; margin: 0; padding: 6px 6px 2px 0; overflow-x: auto; scrollbar-width: none; list-style: none; }
 .pending-files li { position: relative; flex: none; }
 .pending-files li.busy { opacity: .6; }
 .pending-files li > img { display: block; width: 54px; height: 54px; border-radius: 10px; object-fit: cover; background: var(--glass-bg-soft); }
@@ -292,7 +292,7 @@ html[data-theme="light"] .pending-files p { color: #b43b3b; }
 .file-chip strong { display: block; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .file-chip small { display: block; color: var(--muted); font-size: 11px; }
 .sent-files { display: grid; justify-items: start; gap: 7px; }
-.sent-files + p { margin-top: 9px; }
+.message-bubble .sent-files + p { margin-top: 9px; }
 .sent-files .file-chip { max-width: 100%; }
 .sent-pictures { max-width: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
 .sent-pictures span { width: 104px; height: 104px; display: block; overflow: hidden; border-radius: 10px; background: var(--glass-bg-soft); }
