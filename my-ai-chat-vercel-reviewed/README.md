@@ -32,13 +32,16 @@ Gemini API 使用服务端 `GEMINI_API_KEY`。Vertex 使用服务端 `VERTEX_PRO
 
 这个应用没有登录。同源访客可以调用聊天、故事记忆和模型接口。公开站点启用 Vertex 之前，需要另行加上由站点所有者控制的访问限制，否则这些请求会消耗该 Google Cloud 项目的配额。
 
+画图走 Vercel AI Gateway 的 `meta/muse-image-2.0`，按张计费，从 Gateway 余额里扣。部署后使用项目自己的 OIDC token（请求头 `x-vercel-oidc-token`），不需要另建密钥；没有 OIDC 时可以在服务器 Secret 里设置 `AI_GATEWAY_API_KEY`。服务器不会自动重试，避免重复扣费。同样因为没有登录，公开站点启用画图之前，应在 AI Gateway 为这个项目设置预算，或另加访问限制。
+
 | 路径 | 作用 |
 | --- | --- |
 | `POST /api/chat` | 流式聊天。请求字段白名单由 `server/chat.js` 校验，客户端不能传入 `tools` |
 | `GET /api/models` | 模型目录。只接受无查询或 `?refresh=1` |
 | `POST /api/story-memory` | 从当前可见分支提取故事记忆。不附带 Google 搜索 |
+| `POST /api/image` | 用 Muse Image 2.0 画图或改图。只接受 `prompt` 和可选的原图，模型和张数由服务器固定 |
 
-`vercel.json` 里 `api/chat.js` 最长 120 秒并开启取消，`api/story-memory.js` 最长 90 秒并开启取消，`api/models.js` 最长 30 秒。
+`vercel.json` 里 `api/chat.js` 最长 120 秒并开启取消，`api/story-memory.js` 最长 90 秒并开启取消，`api/models.js` 最长 30 秒，`api/image.js` 最长 180 秒并开启取消。
 
 ## 本地存储
 
@@ -47,7 +50,7 @@ IndexedDB 数据库 `my-ai-chat`，版本 4，四个 object store：
 | store | 内容 |
 | --- | --- |
 | `chats` | 对话、分支、故事模式 |
-| `assets` | 壁纸 Blob |
+| `assets` | 壁纸 Blob，以及 `image:<聊天 id>:<图片 id>` 形式的聊天图片 |
 | `storyMemories` | 按分支锚点保存的故事记忆 |
 | `styleReferences` | 最多 5 条风格参考 |
 
@@ -57,10 +60,11 @@ IndexedDB 数据库 `my-ai-chat`，版本 4，四个 object store：
 
 - 故事模式：构思、写正文、继续、退出。写正文时不附带 Google 搜索。
 - 故事记忆：只沿当前可见分支继承，整理时不联网搜索。
+- 画图：点输入框旁的图片按钮后，下一条消息会生成图片。之后的消息默认在当前分支最新的一张图上修改，例如先画小羊，再说“去掉小羊的角”；也可以改为画新图。每条请求记下自己的原图（`imageRequest.baseId`），所以重试、改写和刷新后仍从同一张图开始。
 - 风格参考：保存回复，供后续生成模仿文风。
 - 主界面思考深度和设置里的思考档位共用同一偏好。切换模型或通道不会改写已保存档位；当前模型不支持时，这一次请求不发送该档。
 - 设置码 V1（`MAICFG1.`）：只搬设置和主题，包含 `apiChannel` 与 `webSearch`。非法已知字段会拒绝整份设置码。
-- 备份 V1：按聊天 `updatedAt` 合并。旧备份没有联网搜索字段时仍可导入。
+- 备份 V1：按聊天 `updatedAt` 合并。旧备份没有联网搜索字段时仍可导入。聊天图片放在可选的 `images` 里，总量约 60 MB，超出时先保留最近聊天的图片并提示。
 - 联网搜索：默认开启，设置里可以关闭，文案会提示可能产生 Google 搜索费用。关闭后 SDK 请求不包含搜索工具。开启后，普通聊天和构思会附上 `googleSearch`，由模型决定是否查询；写正文保持关闭。查到网页后，回复下方显示来源和经过 DOMPurify 隔离的 Google 搜索建议。
 
 发给模型的上下文包含当前可见分支上已经完成的回复。有真实正文的 `error`、`interrupted`、`incomplete`、`blocked` 也会进入后续上下文；没有正文时不插入空的 model 轮次。用户主动停止的半句，只有在明确继续时才进入这一次请求。手动续写提示留在 system instruction，不写进模型正文。

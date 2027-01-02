@@ -25,7 +25,7 @@ export const regenerationRuntimeAction = message => isVisibleRuntimeControlMessa
   : null;
 
 function hasVisibleContent(variant) {
-  return typeof variant?.content === 'string' && variant.content.trim().length > 0;
+  return !!variant?.image || typeof variant?.content === 'string' && variant.content.trim().length > 0;
 }
 
 function isTruncatedVariant(variant) {

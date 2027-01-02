@@ -2,6 +2,7 @@ import { DEFAULT_MODEL, isPersistableModelId } from '../shared/models.js';
 import { ensureBranchLineage, sanitizeUserChildSelections } from './state.js';
 import { validateStoryMemory, STORY_MEMORY_SCHEMA_VERSION } from '../shared/story-memory.js';
 import { isStoryRuntimeAction, normalizeStoryRuntime } from '../shared/story-runtime.js';
+import { IMAGE_TYPES, imageAssetPrefix, storedImageFields, storedImageRequest, validImageId } from '../shared/image.js';
 import { storedWebSearchFields } from '../shared/web-search.js';
 
 export const CHAT_DB_NAME = 'my-ai-chat';
@@ -92,6 +93,7 @@ function normalizeAssistantVariant(variant) {
     ...(['complete', 'max_tokens'].includes(variant.completionReason) ? { completionReason: variant.completionReason } : {}),
     ...(validSelectionId(variant.activeChildUserId) ? { activeChildUserId: variant.activeChildUserId } : {}),
     ...storedWebSearchFields(variant),
+    ...storedImageFields(variant),
   };
 }
 
@@ -108,7 +110,8 @@ function normalizeMessage(message) {
     ...(typeof message.error === 'string' ? { error: message.error } : {}),
     ...(typeof message.notice === 'string' ? { notice: message.notice } : {}),
     ...(['complete', 'max_tokens'].includes(message.completionReason) ? { completionReason: message.completionReason } : {}),
-    ...(message.role === 'assistant' ? storedWebSearchFields(message) : {}),
+    ...(message.role === 'assistant' ? { ...storedWebSearchFields(message), ...storedImageFields(message) } : {}),
+    ...storedImageRequest(message),
   };
   if (normalized.role === 'assistant' && Array.isArray(message.variants) && message.variants.length) {
     normalized.variants = message.variants.map(normalizeAssistantVariant);
@@ -198,8 +201,17 @@ export async function loadOrSeedChats(createSeedChats, indexedDBApi = globalThis
 
 export async function deleteChat(chatId, indexedDBApi = globalThis.indexedDB) {
   const database = await openChatDatabase(indexedDBApi);
-  const transaction = database.transaction([CHAT_STORE_NAME, STORY_MEMORY_STORE_NAME], 'readwrite');
+  const transaction = database.transaction([CHAT_STORE_NAME, STORY_MEMORY_STORE_NAME, ASSET_STORE_NAME], 'readwrite');
   transaction.objectStore(CHAT_STORE_NAME).delete(chatId);
+  const assets = transaction.objectStore(ASSET_STORE_NAME), prefix = imageAssetPrefix(chatId);
+  const pictures = assets.openKeyCursor();
+  pictures.addEventListener('success', () => {
+    const item = pictures.result;
+    if (!item) return;
+    const id = String(item.primaryKey);
+    if (id.startsWith(prefix) && !id.slice(prefix.length).includes(':')) assets.delete(item.primaryKey);
+    item.continue();
+  });
   const memoryStore = transaction.objectStore(STORY_MEMORY_STORE_NAME);
   const cursor = memoryStore.index('chatId').openCursor(String(chatId));
   cursor.addEventListener('success', () => {
@@ -364,6 +376,30 @@ export async function deleteWallpaperAsset(indexedDBApi = globalThis.indexedDB) 
   const transaction = database.transaction(ASSET_STORE_NAME, 'readwrite');
   transaction.objectStore(ASSET_STORE_NAME).delete(WALLPAPER_ASSET_ID);
   await transactionDone(transaction);
+}
+
+// Pictures share the assets store with the wallpaper, so the database stays at version 4
+// and an older build can still open it. Raw bytes are stored because Safari can lose saved Blobs.
+function storedImageAsset(record) {
+  if (!validImageId(record?.id) || !IMAGE_TYPES.includes(record.type) || !record.data?.byteLength) throw new Error('Invalid image');
+  return { id: record.id, type: record.type, data: record.data, createdAt: record.createdAt || new Date().toISOString() };
+}
+
+export async function saveImageAssets(images, indexedDBApi = globalThis.indexedDB) {
+  const records = images.map(storedImageAsset);
+  const database = await openChatDatabase(indexedDBApi);
+  const transaction = database.transaction(ASSET_STORE_NAME, 'readwrite');
+  for (const record of records) transaction.objectStore(ASSET_STORE_NAME).put(record);
+  await transactionDone(transaction);
+}
+
+export async function loadImageAsset(id, indexedDBApi = globalThis.indexedDB) {
+  if (!validImageId(id)) return null;
+  const database = await openChatDatabase(indexedDBApi);
+  const transaction = database.transaction(ASSET_STORE_NAME, 'readonly');
+  const record = await requestResult(transaction.objectStore(ASSET_STORE_NAME).get(id));
+  await transactionDone(transaction);
+  return record || null;
 }
 
 export async function closeChatDatabase() {

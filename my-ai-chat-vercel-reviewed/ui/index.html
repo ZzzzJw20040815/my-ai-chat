@@ -89,6 +89,11 @@
         <div class="composer-dock">
           <div class="composer-wrap">
             <form class="composer" id="composerForm">
+              <div class="image-base" id="imageBase" hidden>
+                <img id="imageBaseThumb" alt="" />
+                <span id="imageBaseLabel"></span>
+                <button class="text-button" type="button" id="imageBaseToggle"></button>
+              </div>
               <textarea id="messageInput" rows="1" placeholder="Message Gemini 3.1 Pro…" aria-label="Message" maxlength="50000"></textarea>
               <div class="composer-actions">
                 <div class="composer-left">
@@ -102,6 +107,10 @@
                     </button>
                     <div class="thinking-menu" id="thinkingMenu" role="listbox" aria-label="思考深度" hidden></div>
                   </div>
+                  <button class="image-mode" type="button" id="imageMode" aria-pressed="false" aria-label="画图" title="画图">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="m4 17 4.8-4.2 3.2 2.7 3.6-3.5L20 16"/></svg>
+                    <span>画图</span>
+                  </button>
                 </div>
                 <button class="send-button" type="submit" id="sendButton" aria-label="Send message">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6.5 10.5 12 5l5.5 5.5"/></svg>

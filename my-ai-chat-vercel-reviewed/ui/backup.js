@@ -1,11 +1,15 @@
 import { isPersistableModelId } from '../shared/models.js';
 import { normalizeGlobalSettings } from '../shared/settings.js';
-import { loadChats, saveChats, storedChat } from './storage.js';
+import { base64ToBytes, bytesToBase64, imageTypeFromBytes, validImageId } from '../shared/image.js';
+import { chatImageIds } from './state.js';
+import { loadChats, loadImageAsset, saveChats, saveImageAssets, storedChat } from './storage.js';
 import { saveGlobalSettings } from './settings.js';
 
 export const BACKUP_FORMAT = 'my-ai-chat-backup';
 export const BACKUP_VERSION = 1;
 export const MAX_BACKUP_BYTES = 100 * 1024 * 1024;
+// Leaves room for the chats themselves, so an exported file always stays importable.
+export const MAX_BACKUP_IMAGE_CHARACTERS = 60 * 1024 * 1024;
 
 const MESSAGE_STATUSES = new Set(['complete', 'sending', 'generating', 'stopped', 'interrupted', 'error']);
 const isRecord = value => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -92,7 +96,40 @@ function interruptedCopy(chat) {
   return copy;
 }
 
-export function createBackup({ chats, settings, activeChatId = null, theme = 'dark', now = new Date() }) {
+/** Pictures for a backup, from the most recently used chats first. `skipped` counts those that did not fit. */
+export async function collectBackupImages(chats, { load = loadImageAsset, limit = MAX_BACKUP_IMAGE_CHARACTERS } = {}) {
+  const newestFirst = [...chats].sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
+  const images = [];
+  let used = 0, skipped = 0;
+  for (const id of newestFirst.flatMap(chat => chatImageIds(chat).reverse())) {
+    const record = await load(id);
+    if (!record) continue;
+    const size = Math.ceil(record.data.byteLength / 3) * 4;
+    if (used + size > limit) { skipped++; continue; }
+    used += size;
+    images.push({ id, type: record.type, data: bytesToBase64(new Uint8Array(record.data)) });
+  }
+  return { images, skipped };
+}
+
+// A damaged picture is left out instead of blocking the chats in the same file.
+function validImages(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter(image => {
+    if (!isRecord(image) || !validImageId(image.id) || typeof image.data !== 'string') return false;
+    try { return imageTypeFromBytes(base64ToBytes(image.data.slice(0, 64))) === image.type; }
+    catch { return false; }
+  }).map(({ id, type, data }) => ({ id, type, data }));
+}
+
+function importedImageAssets(images, chats) {
+  const wanted = new Set(chats.flatMap(chatImageIds));
+  return images.filter(image => wanted.has(image.id)).flatMap(({ id, type, data }) => {
+    try { return [{ id, type, data: base64ToBytes(data).buffer }]; } catch { return []; }
+  });
+}
+
+export function createBackup({ chats, images = [], settings, activeChatId = null, theme = 'dark', now = new Date() }) {
   const exportedAt = now instanceof Date ? now.toISOString() : new Date(now).toISOString();
   const normalizedChats = Array.isArray(chats) ? chats.map(interruptedCopy) : [];
   return {
@@ -103,6 +140,7 @@ export function createBackup({ chats, settings, activeChatId = null, theme = 'da
     chats: normalizedChats,
     settings: normalizeGlobalSettings(settings),
     activeChatId: validId(activeChatId) && normalizedChats.some(chat => chat.id === activeChatId) ? activeChatId : null,
+    ...(images.length ? { images } : {}),
   };
 }
 
@@ -112,7 +150,7 @@ export function validateBackup(value) {
   if (!isValidDate(value.exportedAt) || !Array.isArray(value.chats) || !isRecord(value.settings)) invalid();
   const chatIds = new Set();
   for (const chat of value.chats) validateChat(chat, chatIds);
-  const chats = value.chats.map(interruptedCopy);
+  const chats = value.chats.map(interruptedCopy), images = validImages(value.images);
   return {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
@@ -124,6 +162,7 @@ export function validateBackup(value) {
     chats,
     settings: normalizeGlobalSettings(value.settings),
     activeChatId: validId(value.activeChatId) && chats.some(chat => chat.id === value.activeChatId) ? value.activeChatId : null,
+    ...(images.length ? { images } : {}),
   };
 }
 
@@ -187,6 +226,8 @@ export async function importBackup(backup, dependencies = {}) {
   const normalized = validateBackup(backup);
   const localChats = await loadChats(indexedDBApi);
   const plan = planBackupMerge(localChats, normalized.chats);
+  const pictures = importedImageAssets(normalized.images || [], plan.chats);
+  if (pictures.length) await saveImageAssets(pictures, indexedDBApi);
   if (plan.writes.length) await saveChats(plan.writes, indexedDBApi);
   const settings = saveGlobalSettings(normalized.settings, storage);
   return {

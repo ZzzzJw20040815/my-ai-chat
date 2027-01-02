@@ -1,5 +1,6 @@
 import { DEFAULT_MODEL } from '../shared/models.js';
 import { isManualContinuationPrompt, manualContinuationAnchor } from '../shared/story-runtime.js';
+import { IMAGE_CONTEXT_NOTE, storedImageFields } from '../shared/image.js';
 import { storedWebSearchFields } from '../shared/web-search.js';
 export function uniqueId(source = crypto) {
   if (typeof source.randomUUID === 'function') return source.randomUUID();
@@ -29,6 +30,7 @@ function responseVariant(message) {
     ...(['complete', 'max_tokens'].includes(message.completionReason) ? { completionReason: message.completionReason } : {}),
     ...(typeof message.activeChildUserId === 'string' ? { activeChildUserId: message.activeChildUserId } : {}),
     ...storedWebSearchFields(message),
+    ...storedImageFields(message),
   };
 }
 export function activeAssistantVariant(message) {
@@ -157,6 +159,19 @@ export function visibleConversationPath(chat) {
 export function visibleAssistantTurn(chat, messageId) {
   return visibleConversationPath(chat).find(message => message.role === 'assistant' && message.id === messageId) || null;
 }
+/** The picture a new request would edit: the latest one on the branch that is showing. */
+export function latestVisibleImage(chat) {
+  return visibleConversationPath(chat).map(message => message.role === 'assistant' && activeAssistantVariant(message)?.image)
+    .filter(Boolean).at(-1) || null;
+}
+/** True while the newest request on the branch that is showing asked for a picture. */
+export function lastRequestWasImage(chat) {
+  return !!visibleConversationPath(chat).filter(message => message.role === 'user').at(-1)?.imageRequest;
+}
+export function chatImageIds(chat) {
+  return chat.messages.flatMap(message => [message, ...(message.variants || [])])
+    .map(item => item.image?.id).filter((id, index, all) => id && all.indexOf(id) === index);
+}
 export function removeUserDescendants(chat, userId) {
   ensureBranchLineage(chat);
   const removed = new Set();
@@ -191,14 +206,14 @@ export function createChat(model = DEFAULT_MODEL) {
     storyRuntime: { version: 1, stability: 'balanced', transitions: [] } };
 }
 const RETAINED_PARTIAL_STATUSES = new Set(['error', 'interrupted', 'incomplete', 'blocked']);
-const assistantBody = variant => typeof variant?.content === 'string' ? variant.content : '';
+const assistantBody = variant => variant?.image ? IMAGE_CONTEXT_NOTE : typeof variant?.content === 'string' ? variant.content : '';
 const hasAssistantBody = variant => assistantBody(variant).trim().length > 0;
 const isRetainedPartial = variant => hasAssistantBody(variant) && RETAINED_PARTIAL_STATUSES.has(variant.status);
 function contextUser(message) {
   return { id: message.id, role: 'user', content: message.content, status: 'complete' };
 }
 function contextAssistant(variant, status = variant.status) {
-  return { id: variant.id, role: 'assistant', content: variant.content, status };
+  return { id: variant.id, role: 'assistant', content: assistantBody(variant), status };
 }
 function appendAssistant(result, variant, status) {
   const reply = contextAssistant(variant, status);

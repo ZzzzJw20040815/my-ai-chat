@@ -12,6 +12,9 @@ import {
   ensureBranchLineage,
   formatLocalChatTitle,
   assistantVariants,
+  chatImageIds,
+  lastRequestWasImage,
+  latestVisibleImage,
   selectUserChild,
   uniqueId,
   userSiblingTurns,
@@ -34,6 +37,8 @@ import {
 } from './storage.js';
 import { renderMarkdown } from './markdown.js';
 import { mountSearchSuggestion, storedWebSearchFields, webSearchMarkup } from '../shared/web-search.js';
+import { IMAGE_MODEL_NAME, MAX_IMAGE_PROMPT_CHARS } from '../shared/image.js';
+import { closeChatImages, keepImage, mountImages, openImage, requestImage, saveImageToDevice, sourceForEdit } from './images.js';
 import { consumeStream } from './stream.js';
 import { createStreamRenderer, patchHtml } from './stream-render.js';
 import { chatMatches, groupedHistory, historyGroup, titleFromMessage } from './history.js';
@@ -42,7 +47,7 @@ import { applyMobileDisplayPreferences } from './mobile-display.js';
 import { SettingsCodeError, createSettingsCode, parseSettingsCode } from './settings-code.js';
 import { createWallpaperPresenter, decodeWallpaperImage, validateWallpaperFile } from './wallpaper.js';
 import {
-  MAX_BACKUP_BYTES, createBackup, downloadBackup, importBackup as mergeBackup, parseBackupText,
+  MAX_BACKUP_BYTES, collectBackupImages, createBackup, downloadBackup, importBackup as mergeBackup, parseBackupText,
 } from './backup.js';
 import { requestStoragePersistence, storagePersistenceStatus } from './storage-persistence.js';
 import { availableDefaultModel, createModelCatalog } from './model-catalog.js';
@@ -218,7 +223,7 @@ async function removeChat(chatId) {
   try { await deleteChat(chatId); }
   catch { toast('This chat could not be deleted. Please try again.'); return; }
   storyMemorySnapshots = storyMemorySnapshots.filter(snapshot => snapshot.chatId !== chatId);
-  storyMemoryFailures.delete(chatId);
+  storyMemoryFailures.delete(chatId); closeChatImages(chatId);
   if (chatId === activeChat) {
     const next = groupedHistory([...chats.values()].filter(item => item.id !== chatId))[0]?.[1][0];
     if (next) selectChat(next.id); else await newChat();
@@ -246,13 +251,16 @@ function messageHtml(message) {
     const userVariantNav = siblings.length > 1 ? '<span class="variant-nav" aria-label="用户消息分支"><button data-action="user-variant-prev" aria-label="上一个用户消息分支" title="上一个用户消息分支"' +
       (navigationBusy || siblingIndex === 0 ? ' disabled' : '') + '>‹</button><span>' + (siblingIndex + 1) + ' / ' + siblings.length + '</span><button data-action="user-variant-next" aria-label="下一个用户消息分支" title="下一个用户消息分支"' +
       (navigationBusy || siblingIndex === siblings.length - 1 ? ' disabled' : '') + '>›</button></span>' : '';
-    return '<div class="message-bubble"><p>' + escapeHtml(message.content) + '</p></div><div class="message-actions">' +
+    const imageLabel = message.imageRequest
+      ? '<small class="image-request-label">' + (message.imageRequest.baseId ? '修改图片' : '画新图') + '</small>' : '';
+    return '<div class="message-bubble">' + imageLabel + '<p>' + escapeHtml(message.content) + '</p></div><div class="message-actions">' +
       action('edit', 'Edit', icons.edit, false, busy || storyMemoryBusy) + action('copy', 'Copy', icons.copy) + userVariantNav + '</div>';
   }
   const variant = activeAssistantVariant(message);
   const variants = Array.isArray(message.variants) && message.variants.length ? message.variants : [message];
   const variantIndex = Math.max(0, variants.findIndex(item => item.id === variant.id));
   const generating = ['sending','generating'].includes(variant.status);
+  const request = current().messages.find(item => item.id === message.parentUserId);
   const styleSaved = styleReferences.some(reference => reference.sourceVariantId === variant.id);
   const status = generating ? '<span class="generation-status">' + (variant.status === 'sending' ? 'Sending…' : 'Generating…') + '</span>' :
     variant.status === 'stopped' ? '<span class="generation-status">Stopped · partial response excluded from context</span>' : '';
@@ -260,6 +268,7 @@ function messageHtml(message) {
   const variantNav = variants.length > 1 ? '<span class="variant-nav" aria-label="Response variants"><button data-action="variant-prev" aria-label="Previous response" title="Previous response"' +
     (busy || variantIndex === 0 ? ' disabled' : '') + '>‹</button><span>' + (variantIndex + 1) + ' / ' + variants.length + '</span><button data-action="variant-next" aria-label="Next response" title="Next response"' +
     (busy || variantIndex === variants.length - 1 ? ' disabled' : '') + '>›</button></span>' : '';
+  if (request?.imageRequest) return imageReplyHtml(variant, request, { busy, generating, error, variantNav });
   const lastAssistant = visibleConversationPath(current()).filter(item => item.role === 'assistant').at(-1);
   const showContinue = message.id === lastAssistant?.id && continuationAvailability(current(), busy).action === 'continue_incomplete';
   return '<div class="assistant-mark" aria-hidden="true">AI</div><div class="assistant-body"><div class="message-content">' +
@@ -272,6 +281,22 @@ function messageHtml(message) {
     action('like', 'Like', icons.like, variant.feedback === 'like', generating) +
     action('dislike', 'Dislike', icons.dislike, variant.feedback === 'dislike', generating) + variantNav +
     '</div><span class="message-model">' + escapeHtml(modelName(variant.model)) + '</span></div>';
+}
+function imageReplyHtml(variant, request, { busy, generating, error, variantNav }) {
+  const { image } = variant;
+  const ratio = image?.width && image?.height ? image.width / image.height : 1;
+  const picture = image
+    ? '<div class="image-frame" style="--image-ratio:' + ratio.toFixed(4) + '"><img data-image-id="' + escapeHtml(image.id) +
+      '" alt="' + escapeHtml(request.content) + '" /></div>'
+    : generating ? '<div class="image-pending"><div class="typing" aria-hidden="true"><i></i><i></i><i></i></div><span>' +
+      (request.imageRequest.baseId ? '正在修改图片…' : '正在画图…') + '</span></div>' : '';
+  return '<div class="assistant-mark" aria-hidden="true">AI</div><div class="assistant-body image-reply"><div class="message-content">' + picture +
+    '</div>' + error + (variant.status === 'stopped' ? '<span class="generation-status">已停止，没有保存图片</span>' : '') +
+    '<div class="message-actions">' + (image ? action('save-image', '保存图片', icons.download) : '') +
+    action('regenerate', image ? '重新画一张' : '重试', icons.redo, false, busy) +
+    (image ? action('like', 'Like', icons.like, variant.feedback === 'like') +
+      action('dislike', 'Dislike', icons.dislike, variant.feedback === 'dislike') : '') + variantNav +
+    '</div><span class="message-model">' + IMAGE_MODEL_NAME + '</span></div>';
 }
 function panelList(title, items) {
   if (!items.length) return '';
@@ -352,9 +377,10 @@ function renderConversation(bottom = false) {
   for (const message of visibleConversationPath(chat).filter(message => !isRuntimeControlMessage(message) || isVisibleRuntimeControlMessage(message))) {
     const article = document.createElement('article'); article.className = 'message ' + message.role;
     article.dataset.messageId = message.id; article.innerHTML = messageHtml(message);
-    mountSearchSuggestions(article);
+    mountSearchSuggestions(article); mountImages(article);
     $('.messages').append(article);
   }
+  syncImageMode();
   syncMobileStoryButton(chat);
   resizeEditTextarea($('.edit-area textarea'));
   if (!$('#storyMenu').hidden) renderStoryMenu($('#storyMenu').dataset.view || 'overview');
@@ -460,7 +486,7 @@ function updateMessage(chatId, message) {
   streamRenderer.cancel();
   if (element) {
     element.innerHTML = messageHtml(message);
-    mountSearchSuggestions(element);
+    mountSearchSuggestions(element); mountImages(element);
   }
   if (nearBottom) conversation.scrollTop = conversation.scrollHeight;
   syncScrollToBottomButton();
@@ -487,11 +513,31 @@ function syncComposer() {
 }
 function syncModel() {
   const id = current().model;
-  $('#currentModel').textContent = modelName(id); input.placeholder = 'Message ' + modelName(id) + '…';
+  $('#currentModel').textContent = modelName(id); syncImageMode();
   $('#modelMenu').innerHTML = modelCatalog.models.map(model => '<button class="model-option' + (id === model.id ? ' selected' : '') +
     '" role="option" aria-selected="' + (id === model.id) + '" data-model="' + model.id + '"><span><strong>' +
     escapeHtml(model.name) + (model.source === 'discovered' ? ' <span class="model-source-badge">Auto</span>' : '') +
     '</strong><small>' + escapeHtml(model.description) + '</small></span><span>' + (id === model.id ? '✓' : '') + '</span></button>').join('');
+}
+// Picture mode follows the conversation: it stays on while the newest request is a picture,
+// so "remove the horns" edits it. The button overrides that for the next message only.
+const imageModeOn = chat => chat.imageMode ?? lastRequestWasImage(chat);
+const imageToEdit = chat => chat.imageFresh ? null : latestVisibleImage(chat);
+function syncImageMode() {
+  const chat = current(), on = imageModeOn(chat), latest = on ? latestVisibleImage(chat) : null, base = on ? imageToEdit(chat) : null;
+  const button = $('#imageMode');
+  button.setAttribute('aria-pressed', String(on)); button.disabled = !!generation;
+  button.title = on ? '关闭画图，回到文字聊天' : '画图'; button.setAttribute('aria-label', button.title);
+  $('.thinking-control').hidden = on;
+  input.placeholder = on ? (base ? '描述怎么改这张图片…' : '描述想要的图片…') : 'Message ' + modelName(chat.model) + '…';
+  $('#imageBase').hidden = !latest;
+  if (!latest) return;
+  $('#imageBaseLabel').textContent = base ? '在这张图片上修改' : '画一张新图片';
+  $('#imageBaseToggle').textContent = base ? '改为画新图' : '改为修改上一张';
+  const thumb = $('#imageBaseThumb');
+  thumb.hidden = !base;
+  if (base && thumb.dataset.imageId !== base.id) { thumb.removeAttribute('src'); thumb.dataset.imageId = base.id; }
+  if (base) void openImage(base.id).then(entry => { if (entry && thumb.dataset.imageId === base.id) thumb.src = entry.url; });
 }
 function setModelMenu(open, focus = false) {
   $('#modelMenu').classList.toggle('open', open); $('#modelButton').setAttribute('aria-expanded', String(open));
@@ -697,16 +743,9 @@ function applyApiChannel(channel) {
 }
 async function generate(chat, user, existingTurn = null, existingVariant = null, regenerationReason = null, runtimeAction = null) {
   if (generation) return;
+  if (user.imageRequest) return generateImage(chat, user, existingTurn, existingVariant);
   if (!channelReady()) return;
-  const assistant = existingTurn || createMessage('assistant', '', chat.model);
-  const variant = existingVariant || assistant;
-  variant.status = 'sending';
-  if (!existingTurn) {
-    assistant.parentUserId = user.id;
-    chat.messages.push(assistant);
-  }
-  const job = { chatId: chat.id, messageId: assistant.id, variantId: variant.id, abort: new AbortController() };
-  generation = job; syncComposer(); renderConversation(true);
+  const { assistant, variant, job } = beginReply(chat, user, existingTurn, existingVariant, chat.model);
   const runtime = storyRuntimeState(chat);
   const path = visibleConversationPath(chat);
   const userIndex = path.findIndex(message => message.id === user.id);
@@ -771,14 +810,51 @@ async function generate(chat, user, existingTurn = null, existingVariant = null,
   } catch (error) {
     if (job.abort.signal.aborted) variant.status = 'stopped';
     else { variant.status = 'error'; variant.error = error instanceof TypeError ? '网络连接失败，请检查网络后重试。' : error.message || '生成失败，请重试。'; }
-  } finally {
-    if (generation === job) generation = null;
-    updateMessage(chat.id, assistant);
-    syncComposer();
-    $('#replyStatus').textContent = variant.status === 'complete' ? 'Reply complete' : variant.status === 'stopped' ? 'Reply stopped' : 'Reply failed';
-    if (activeChat === chat.id) renderConversation(shouldFollowStreaming(conversation));
-    await persistChat(chat);
+  } finally { await finishReply(chat, assistant, variant, job); }
+}
+function beginReply(chat, user, existingTurn, existingVariant, model) {
+  const assistant = existingTurn || createMessage('assistant', '', model);
+  const variant = existingVariant || assistant;
+  variant.status = 'sending';
+  if (!existingTurn) {
+    assistant.parentUserId = user.id;
+    chat.messages.push(assistant);
   }
+  const job = { chatId: chat.id, messageId: assistant.id, variantId: variant.id, abort: new AbortController() };
+  generation = job; syncComposer(); renderConversation(true);
+  return { assistant, variant, job };
+}
+async function finishReply(chat, assistant, variant, job) {
+  if (generation === job) generation = null;
+  updateMessage(chat.id, assistant);
+  syncComposer(); syncImageMode();
+  $('#replyStatus').textContent = variant.status === 'complete' ? 'Reply complete' : variant.status === 'stopped' ? 'Reply stopped' : 'Reply failed';
+  if (activeChat === chat.id) renderConversation(shouldFollowStreaming(conversation));
+  await persistChat(chat);
+}
+async function generateImage(chat, user, existingTurn, existingVariant) {
+  const { assistant, variant, job } = beginReply(chat, user, existingTurn, existingVariant, null);
+  const { signal } = job.abort;
+  $('#replyStatus').textContent = 'Generating image';
+  // Saved first, so a reload in the middle leaves a reply that can be retried.
+  void persistChat(chat);
+  try {
+    // The base was fixed when the message was sent, so retries and edited messages start from the same picture.
+    const { baseId } = user.imageRequest;
+    const base = baseId ? await openImage(baseId) : null;
+    if (baseId && !base) throw new Error('要修改的图片不在这台设备上，所以没有生成。可以改为画新图。');
+    const result = await requestImage({
+      prompt: user.content, source: base ? await sourceForEdit(base) : null, signal,
+      onStart: () => { variant.status = 'generating'; },
+    });
+    signal.throwIfAborted();
+    const { image, stored } = await keepImage(chat.id, result);
+    variant.image = image; variant.status = 'complete';
+    if (!stored) toast('这张图片没能存到这台设备，关闭页面后会消失。请先保存图片。');
+  } catch (error) {
+    if (signal.aborted) variant.status = 'stopped';
+    else { variant.status = 'error'; variant.error = error instanceof TypeError ? '网络连接失败，请检查网络后重试。' : error.message || '生成失败，请重试。'; }
+  } finally { await finishReply(chat, assistant, variant, job); }
 }
 function stopGeneration() {
   if (!generation) return;
@@ -796,7 +872,7 @@ async function retry(messageId, regenerationReason = null) {
   if (!message) return;
   const user = chat.messages.find(item => item.id === message.parentUserId && item.role === 'user');
   if (!user) return;
-  const variantMessage = createMessage('assistant', '', chat.model);
+  const variantMessage = createMessage('assistant', '', user.imageRequest ? null : chat.model);
   variantMessage.status = 'sending';
   const variant = addAssistantVariant(message, variantMessage);
   renderConversation(true); await persistChat(chat);
@@ -1041,6 +1117,11 @@ $('#composerForm').addEventListener('submit', async event => {
   event.preventDefault();
   if (generation || editingId || !input.value.trim()) return;
   const chat = current(), user = createMessage('user', input.value.trim());
+  if (imageModeOn(chat)) {
+    if (user.content.length > MAX_IMAGE_PROMPT_CHARS) { toast(`图片描述请控制在 ${MAX_IMAGE_PROMPT_CHARS} 字以内。`); return; }
+    user.imageRequest = { baseId: imageToEdit(chat)?.id ?? null };
+  }
+  chat.imageMode = undefined; chat.imageFresh = false;
   const leafAssistant = visibleConversationPath(chat).filter(message => message.role === 'assistant').at(-1);
   user.parentVariantId = leafAssistant ? activeAssistantVariant(leafAssistant).id : null;
   chat.messages.push(user);
@@ -1055,6 +1136,15 @@ $('#composerForm').addEventListener('submit', async event => {
 });
 $('#sendButton').addEventListener('click', () => { if (generation?.chatId === activeChat) stopGeneration(); });
 input.addEventListener('input', () => { current().draft = input.value; syncComposer(); });
+$('#imageMode').addEventListener('click', () => {
+  const chat = current();
+  chat.imageMode = !imageModeOn(chat); chat.imageFresh = false;
+  closeThinkingMenu(); syncImageMode(); input.focus();
+});
+$('#imageBaseToggle').addEventListener('click', () => {
+  const chat = current();
+  chat.imageFresh = !chat.imageFresh; syncImageMode(); input.focus();
+});
 input.addEventListener('keydown', event => {
   // Touch keyboards have no Shift+Enter, so there Return adds a line and the button sends.
   if (touchKeyboard.matches) return;
@@ -1159,18 +1249,21 @@ $('#importSettingsCode').addEventListener('click', () => {
   $('#settingsCodeInput').value = '';
   toast('配置已导入，新设置已经生效。');
 });
-$('#exportBackup').addEventListener('click', () => {
+$('#exportBackup').addEventListener('click', async () => {
   if (dataTransferBusy || generation) return;
   dataTransferBusy = true; syncSettingsUi();
   try {
+    const list = [...chats.values()];
+    const { images, skipped } = list.some(chat => chatImageIds(chat).length) ? await collectBackupImages(list) : { images: [], skipped: 0 };
     const backup = createBackup({
-      chats: [...chats.values()],
+      chats: list,
+      images,
       settings: globalSettings,
       activeChatId: activeChat,
       theme: document.documentElement.dataset.theme,
     });
     downloadBackup(backup);
-    toast('Backup downloaded');
+    toast(skipped ? `Backup downloaded without ${skipped} older pictures` : 'Backup downloaded');
   } catch {
     toast('Backup could not be exported. Please try again.');
   } finally {
@@ -1411,7 +1504,8 @@ conversation.addEventListener('click', async event => {
       updateMessage(chat.id, message); void persistChat(chat); break;
     case 'regenerate': {
       const variant = activeAssistantVariant(message);
-      if (variant.status === 'error' || variant.status === 'stopped') void retry(message.id);
+      const request = chat.messages.find(item => item.id === message.parentUserId);
+      if (request?.imageRequest || variant.status === 'error' || variant.status === 'stopped') void retry(message.id);
       else openRegenerateMenu(message.id, button);
       break;
     }
@@ -1419,6 +1513,11 @@ conversation.addEventListener('click', async event => {
       void runStoryRuntimeAction('continue_incomplete');
       break;
     case 'save-style': void saveActiveStyleReference(chat, message); break;
+    case 'save-image': {
+      const saved = await saveImageToDevice(activeAssistantVariant(message).image?.id, { preferShare: touchKeyboard.matches });
+      if (!saved) toast('这张图片不在这台设备上。');
+      break;
+    }
     case 'variant-prev': case 'variant-next': {
       if (generation || !Array.isArray(message.variants)) return;
       const index = message.variants.findIndex(variant => variant.id === message.activeVariantId);
@@ -1454,6 +1553,7 @@ conversation.addEventListener('click', async event => {
       }
       const revision = createMessage('user', value);
       revision.parentVariantId = message.parentVariantId ?? null;
+      if (message.imageRequest) revision.imageRequest = { ...message.imageRequest };
       chat.messages.push(revision);
       if (!selectUserChild(chat, revision.id)) {
         chat.messages.pop(); toast('无法创建新的用户分支。'); return;

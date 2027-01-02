@@ -13,6 +13,10 @@
     "api/story-memory.js": {
       "maxDuration": 90,
       "supportsCancellation": true
+    },
+    "api/image.js": {
+      "maxDuration": 180,
+      "supportsCancellation": true
     }
   }
 }

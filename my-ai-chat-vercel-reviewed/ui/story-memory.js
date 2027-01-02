@@ -80,7 +80,8 @@ function storyMemoryMessagesFromPath(path) {
     return {
       id: source.id,
       role: message.role,
-      content: typeof source.content === 'string' ? source.content : '',
+      // A picture request describes a drawing, not something that happened in the story.
+      content: typeof source.content === 'string' && !message.imageRequest ? source.content : '',
       status: typeof source.status === 'string' ? source.status : 'complete',
       createdAt: source.createdAt || message.createdAt,
     };
