@@ -39,6 +39,7 @@ import { renderMarkdown } from './markdown.js';
 import { mountSearchSuggestion, storedWebSearchFields, webSearchMarkup } from '../shared/web-search.js';
 import { IMAGE_MODEL_NAME, MAX_IMAGE_PROMPT_CHARS } from '../shared/image.js';
 import { closeChatImages, keepImage, mountImages, openImage, requestImage, saveImageToDevice, sourceForEdit } from './images.js';
+import { createCreditMeter } from './credits.js';
 import { consumeStream } from './stream.js';
 import { createStreamRenderer, patchHtml } from './stream-render.js';
 import { chatMatches, groupedHistory, historyGroup, titleFromMessage } from './history.js';
@@ -832,6 +833,12 @@ async function finishReply(chat, assistant, variant, job) {
   if (activeChat === chat.id) renderConversation(shouldFollowStreaming(conversation));
   await persistChat(chat);
 }
+// The Gemini chat is billed by Google, so the line says what this balance is for.
+const creditMeter = createCreditMeter({ show: ({ balance, updating }) => {
+  $('#creditBalance').textContent = updating
+    ? 'Vercel 余额 ' + (balance === null ? '' : '$' + balance + ' ') + '更新中…'
+    : balance === null ? 'Vercel 余额读取失败，点按重试' : 'Vercel 余额 $' + balance + ' · 仅用于画图';
+} });
 async function generateImage(chat, user, existingTurn, existingVariant) {
   const { assistant, variant, job } = beginReply(chat, user, existingTurn, existingVariant, null);
   const { signal } = job.abort;
@@ -854,7 +861,10 @@ async function generateImage(chat, user, existingTurn, existingVariant) {
   } catch (error) {
     if (signal.aborted) variant.status = 'stopped';
     else { variant.status = 'error'; variant.error = error instanceof TypeError ? '网络连接失败，请检查网络后重试。' : error.message || '生成失败，请重试。'; }
-  } finally { await finishReply(chat, assistant, variant, job); }
+  } finally {
+    void creditMeter.afterPicture(variant.status === 'complete');
+    await finishReply(chat, assistant, variant, job);
+  }
 }
 function stopGeneration() {
   if (!generation) return;
@@ -1143,6 +1153,9 @@ $('#imageMode').addEventListener('click', () => {
   chat.imageMode = !imageModeOn(chat); chat.imageFresh = false;
   closeThinkingMenu(); syncImageMode(); input.focus();
 });
+$('#creditBalance').addEventListener('click', () => void creditMeter.refresh());
+// Coming back from topping up in another tab should show the new balance.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void creditMeter.refreshIfStale(); });
 $('#imageBaseToggle').addEventListener('click', () => {
   const chat = current();
   chat.imageFresh = !chat.imageFresh; syncImageMode(); input.focus();
@@ -1668,6 +1681,7 @@ async function initializeApp() {
   setTheme(theme); closeSidebar(); syncModel(); renderHistory(); renderConversation(!current().demo); syncComposer();
   syncSettingsUi();
   void refreshStoragePersistence();
+  void creditMeter.refresh();
   void modelCatalog.autoRefresh().then(result => {
     if (!result.ok) return;
     ensureAvailableDefaultModel(true);

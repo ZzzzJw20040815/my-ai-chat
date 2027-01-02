@@ -2,8 +2,8 @@ import {
   base64ToBytes, IMAGE_MODEL, imageTypeFromBytes, MAX_IMAGE_BODY_BYTES, MAX_IMAGE_PROMPT_CHARS, MAX_SOURCE_IMAGE_BYTES,
 } from '../shared/image.js';
 import { readPayload } from './chat.js';
+import { fromAnotherSite, GATEWAY_URL, gatewayToken } from './gateway.js';
 
-const GATEWAY_URL = 'https://ai-gateway.vercel.sh/v1/images/';
 const HEARTBEAT_MS = 10000;
 export const IMAGE_TIMEOUT_MS = 170000;
 export const IMAGE_ERROR_TEXT = Object.freeze({
@@ -76,7 +76,7 @@ export function gatewayRequest({ prompt, source }) {
 // One request is one billed picture, so nothing here retries.
 async function gatewayImage(token, input, signal, fetchImpl) {
   const { path, body } = gatewayRequest(input);
-  const response = await fetchImpl(GATEWAY_URL + path, {
+  const response = await fetchImpl(`${GATEWAY_URL}/images/${path}`, {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -96,9 +96,7 @@ async function gatewayImage(token, input, signal, fetchImpl) {
 
 export async function handleImage(request, env, fetchImpl = fetch, { timeoutMs = IMAGE_TIMEOUT_MS, heartbeatMs = HEARTBEAT_MS } = {}) {
   if (request.method !== 'POST') return jsonError('INVALID_REQUEST', 405);
-  const origin = request.headers.get('origin');
-  if ((origin && origin !== new URL(request.url).origin) || request.headers.get('sec-fetch-site') === 'cross-site')
-    return jsonError('INVALID_REQUEST', 403);
+  if (fromAnotherSite(request)) return jsonError('INVALID_REQUEST', 403);
   if (!request.headers.get('content-type')?.startsWith('application/json')) return jsonError('INVALID_REQUEST', 415);
   let input;
   try { input = validateImagePayload(await readPayload(request, MAX_IMAGE_BODY_BYTES)); }
@@ -106,8 +104,7 @@ export async function handleImage(request, env, fetchImpl = fetch, { timeoutMs =
     if (error.message === 'CONTEXT_LIMIT' || error.code === 'IMAGE_TOO_LARGE') return jsonError('IMAGE_TOO_LARGE', 413);
     return jsonError(error.code === 'PROMPT_LIMIT' ? 'PROMPT_LIMIT' : 'INVALID_REQUEST', 400);
   }
-  // Vercel adds the project's own short-lived token to each request, so no key has to be stored.
-  const token = env.AI_GATEWAY_API_KEY?.trim() || request.headers.get('x-vercel-oidc-token') || env.VERCEL_OIDC_TOKEN;
+  const token = gatewayToken(request, env);
   if (!token) return jsonError('GATEWAY_AUTH', 503);
 
   const abort = new AbortController();

@@ -39,9 +39,10 @@ Gemini API 使用服务端 `GEMINI_API_KEY`。Vertex 使用服务端 `VERTEX_PRO
 | `POST /api/chat` | 流式聊天。请求字段白名单由 `server/chat.js` 校验，客户端不能传入 `tools` |
 | `GET /api/models` | 模型目录。只接受无查询或 `?refresh=1` |
 | `POST /api/story-memory` | 从当前可见分支提取故事记忆。不附带 Google 搜索 |
+| `GET /api/credits` | 只返回 Vercel AI Gateway 的余额，用同一个 OIDC token 查询，不返回累计花费或其他账户信息 |
 | `POST /api/image` | 用 Muse Image 2.0 画图或改图。只接受 `prompt` 和可选的原图，模型和张数由服务器固定 |
 
-`vercel.json` 里 `api/chat.js` 最长 120 秒并开启取消，`api/story-memory.js` 最长 90 秒并开启取消，`api/models.js` 最长 30 秒，`api/image.js` 最长 180 秒并开启取消。
+`vercel.json` 里 `api/chat.js` 最长 120 秒并开启取消，`api/story-memory.js` 最长 90 秒并开启取消，`api/models.js` 最长 30 秒，`api/image.js` 最长 180 秒并开启取消，`api/credits.js` 最长 15 秒。
 
 ## 本地存储
 
@@ -61,6 +62,7 @@ IndexedDB 数据库 `my-ai-chat`，版本 4，四个 object store：
 - 故事模式：构思、写正文、继续、退出。写正文时不附带 Google 搜索。
 - 故事记忆：只沿当前可见分支继承，整理时不联网搜索。
 - 画图：点输入框旁的图片按钮后，下一条消息会生成图片。之后的消息默认在当前分支最新的一张图上修改，例如先画小羊，再说“去掉小羊的角”；也可以改为画新图。每条请求记下自己的原图（`imageRequest.baseId`），所以重试、改写和刷新后仍从同一张图开始。
+- Vercel 余额：输入框下方显示 AI Gateway 余额，只用于画图，不包含 Gemini 聊天的费用。打开页面、画图之后、离开超过一分钟再回来时更新，点按也会更新；读取失败时不显示旧金额。没有登录，所以能打开站点的人都能看到这个余额。
 - 风格参考：保存回复，供后续生成模仿文风。
 - 主界面思考深度和设置里的思考档位共用同一偏好。切换模型或通道不会改写已保存档位；当前模型不支持时，这一次请求不发送该档。
 - 设置码 V1（`MAICFG1.`）：只搬设置和主题，包含 `apiChannel` 与 `webSearch`。非法已知字段会拒绝整份设置码。

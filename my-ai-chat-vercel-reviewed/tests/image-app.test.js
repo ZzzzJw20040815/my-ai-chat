@@ -46,11 +46,12 @@ async function openApp(indexedDB, storage, fetchMock) {
 const sse = list => new Response(list.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'Content-Type': 'text/event-stream' } });
 // Every generated picture has its own color, so a request shows exactly which one it was based on.
 function backend() {
-  const images = [], chats = [], made = []; let next = null;
+  const images = [], chats = [], made = [], balanceDown = { value: false }; let next = null;
   return {
-    images, chats, made, failNext: message => { next = message; },
+    images, chats, made, balanceDown, failNext: message => { next = message; },
     fetch: async (url, init) => {
       if (String(url).includes('/api/models')) return Response.json({ error: {} }, { status: 503 });
+      if (url === '/api/credits') return balanceDown.value ? Response.json({ error: {} }, { status: 502 }) : Response.json({ balance: (5 - made.length / 100).toFixed(2) });
       const body = JSON.parse(init.body);
       if (url === '/api/chat') { chats.push(body); return sse([{ type: 'start' }, { type: 'delta', text: '好的。' }, { type: 'done', notice: null }]); }
       assert.equal(url, '/api/image');
@@ -61,14 +62,19 @@ function backend() {
     },
   };
 }
-const idle = () => waitFor(() => $('#sendButton').type === 'submit' && !$('.image-pending') && !$('.typing'), 'the reply to finish');
-async function send(text) {
+// The app announces the end of every reply, so a slow machine cannot make a test look too early.
+async function reply(act) {
+  $('#replyStatus').textContent = '';
+  act();
+  await waitFor(() => $('#replyStatus').textContent.startsWith('Reply '), 'the reply to finish');
+}
+function submit(text) {
   const input = $('#messageInput');
   input.value = text; input.dispatchEvent(new window.Event('input', { bubbles: true }));
   $('#composerForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
-  await new Promise(resolve => setTimeout(resolve, 20)); await idle();
 }
-const click = async target => { target.click(); await new Promise(resolve => setTimeout(resolve, 20)); await idle(); };
+const send = text => reply(() => submit(text));
+const clickForReply = target => reply(() => target.click());
 const replyAction = (turn, name) => $(`.message.assistant:nth-of-type(${turn * 2}) [data-action="${name}"]`);
 const storedChat = async indexedDB => (await loadChats(indexedDB)).find(chat => !chat.demo);
 
@@ -98,21 +104,21 @@ test('each request edits the picture that is showing, through retries, versions,
   assert.deepEqual(server.images[1], { prompt: '去掉小羊的角', image: server.made[0] });
 
   // A retry starts again from the lamb, not from the result it replaces.
-  await click(replyAction(2, 'regenerate'));
+  await clickForReply(replyAction(2, 'regenerate'));
   assert.deepEqual(server.images[2], { prompt: '去掉小羊的角', image: server.made[0] });
   await send('换成晚上');
   assert.equal(server.images[3].image, server.made[2]);
 
   // Going back to the first version hides the night picture and edits what is on screen.
-  await click(replyAction(2, 'variant-prev'));
+  replyAction(2, 'variant-prev').click();
   await send('加一朵花');
   assert.equal(server.images[4].image, server.made[1]);
 
   // Rewording a request keeps its starting picture.
-  await click($('.message.user:nth-of-type(3) [data-action="edit"]'));
+  $('.message.user:nth-of-type(3) [data-action="edit"]').click();
   const editor = $('.edit-area textarea');
   editor.value = '把角变成金色'; editor.dispatchEvent(new window.Event('input', { bubbles: true }));
-  await click($('[data-action="edit-save"]'));
+  await clickForReply($('[data-action="edit-save"]'));
   assert.deepEqual(server.images[5], { prompt: '把角变成金色', image: server.made[0] });
 
   // A new picture on request, then back to editing.
@@ -136,6 +142,28 @@ test('each request edits the picture that is showing, through retries, versions,
   $('#imageMode').click();
   await send('给猫戴上帽子');
   assert.equal(server.images[7].image, server.made[6]);
+  await closeChatDatabase();
+});
+
+test('the page shows the Vercel balance, follows each picture, and never shows an old amount after a failed lookup', async () => {
+  const indexedDB = new IDBFactory(), server = backend();
+  await openApp(indexedDB, memoryStorage(), server.fetch);
+  const line = () => $('#creditBalance').textContent;
+  await waitFor(() => line() === 'Vercel 余额 $5.00 · 仅用于画图', 'the first balance');
+  $('#newChatButton').click(); $('#imageMode').click();
+  await send('一只小羊');
+  await waitFor(() => line() === 'Vercel 余额 $4.99 · 仅用于画图', 'the balance after a picture');
+  server.balanceDown.value = true;
+  $('#creditBalance').click();
+  await waitFor(() => line() === 'Vercel 余额读取失败，点按重试', 'the failed lookup');
+  assert.doesNotMatch(line(), /\$/);
+  // A failed lookup leaves the chat working.
+  $('#imageMode').click();
+  await send('你好');
+  assert.equal(server.chats.length, 1);
+  server.balanceDown.value = false;
+  $('#creditBalance').click();
+  await waitFor(() => line() === 'Vercel 余额 $4.99 · 仅用于画图', 'the balance after a retry');
   await closeChatDatabase();
 });
 
@@ -168,14 +196,13 @@ test('stopping leaves a retryable reply and no picture', async () => {
   await openApp(indexedDB, memoryStorage(), (url, init) => url === '/api/image' && hold
     ? new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason))) : server.fetch(url, init));
   $('#newChatButton').click(); $('#imageMode').click();
-  const input = $('#messageInput'); input.value = '一只小羊';
-  $('#composerForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  submit('一只小羊');
   await waitFor(() => $('.image-pending'));
   await waitFor(async () => (await storedChat(indexedDB))?.messages.at(-1)?.role === 'assistant', 'the pending reply to be saved');
-  await click($('#sendButton'));
+  await clickForReply($('#sendButton'));
   assert.match($('.image-reply').textContent, /已停止/);
   hold = false;
-  await click(replyAction(1, 'regenerate'));
+  await clickForReply(replyAction(1, 'regenerate'));
   assert.ok($('.image-reply img'));
   assert.deepEqual(server.images, [{ prompt: '一只小羊' }]);
   await closeChatDatabase();

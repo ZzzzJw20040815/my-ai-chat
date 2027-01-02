@@ -436,6 +436,14 @@ html[data-theme="light"] .moon-icon { display: none; }
 .send-button { width: 36px; height: 36px; display: grid; place-items: center; border: 0; border-radius: 10px; background: var(--text); color: var(--bg); cursor: pointer; }
 .send-button:hover { transform: translateY(-1px); }.send-button:disabled { opacity: .35; cursor: default; transform: none; }
 .send-button svg { width: 18px; stroke-width: 2.2; }
+.credit-balance {
+  position: relative; display: block; margin: 7px auto 0; padding: 0 6px; border: 0; background: transparent;
+  color: var(--muted); cursor: pointer; font-size: 12px; line-height: 1.4; font-variant-numeric: tabular-nums;
+}
+.credit-balance + .composer-note { margin-top: 3px; }
+/* A thumb-sized target around one small line of text. */
+.credit-balance::after { content: ""; position: absolute; inset: -7px -10px -12px; }
+.credit-balance:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; border-radius: 6px; }
 .composer-note { margin: 8px 0 0; color: var(--muted-2); text-align: center; font-size: 11px; }
 
 .mobile-scrim { display: none; position: fixed; z-index: 25; inset: 0; background: rgba(0,0,0,.55); backdrop-filter: blur(2px); }
