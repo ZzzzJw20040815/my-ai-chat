@@ -12,7 +12,7 @@ import {
   ensureBranchLineage,
   formatLocalChatTitle,
   assistantVariants,
-  chatImageIds,
+  chatAssetIds,
   lastRequestWasImage,
   latestVisibleImage,
   selectUserChild,
@@ -38,7 +38,11 @@ import {
 import { renderMarkdown } from './markdown.js';
 import { mountSearchSuggestion, storedWebSearchFields, webSearchMarkup } from '../shared/web-search.js';
 import { IMAGE_MODEL_NAME, MAX_IMAGE_PROMPT_CHARS } from '../shared/image.js';
-import { closeChatImages, keepImage, mountImages, openImage, requestImage, saveImageToDevice, sourceForEdit } from './images.js';
+import { isPicture, MAX_ATTACHMENTS, PDF_TYPE } from '../shared/attachments.js';
+import {
+  closeAsset, closeChatAssets, keepImage, mountImages, openAsset, requestImage, saveImageToDevice, sourceForEdit, storeAssets,
+} from './images.js';
+import { AttachmentError, fileSize, fitsOneMessage, packChatRequest, readAttachment, stageAttachment } from './attachments.js';
 import { createCreditMeter } from './credits.js';
 import { consumeStream } from './stream.js';
 import { createStreamRenderer, patchHtml } from './stream-render.js';
@@ -224,7 +228,7 @@ async function removeChat(chatId) {
   try { await deleteChat(chatId); }
   catch { toast('This chat could not be deleted. Please try again.'); return; }
   storyMemorySnapshots = storyMemorySnapshots.filter(snapshot => snapshot.chatId !== chatId);
-  storyMemoryFailures.delete(chatId); closeChatImages(chatId);
+  storyMemoryFailures.delete(chatId); closeChatAssets(chatId);
   if (chatId === activeChat) {
     const next = groupedHistory([...chats.values()].filter(item => item.id !== chatId))[0]?.[1][0];
     if (next) selectChat(next.id); else await newChat();
@@ -236,6 +240,23 @@ function action(action, label, icon, selected = false, disabled = false) {
     (['like', 'dislike'].includes(action) ? ' aria-pressed="' + selected + '"' : '') + (disabled ? ' disabled' : '') +
     '>' + icon + '<span class="action-label">' + label + '</span></button>';
 }
+function fileLabel(attachment) {
+  const extension = /\.([a-z0-9]{1,5})$/i.exec(attachment.name)?.[1]?.toUpperCase();
+  const kind = attachment.type === PDF_TYPE ? 'PDF' : extension || '文件';
+  return kind + (attachment.extracted ? ' · 只读取文字' : ' · ' + fileSize(attachment.size));
+}
+function fileChip(attachment) {
+  return '<span class="file-chip">' + icons.file + '<span><strong>' + escapeHtml(attachment.name) + '</strong><small>' +
+    escapeHtml(fileLabel(attachment)) + '</small></span></span>';
+}
+function attachmentsHtml(message) {
+  if (!message.attachments?.length) return '';
+  const pictures = message.attachments.filter(isPicture), files = message.attachments.filter(item => !isPicture(item));
+  const ratio = pictures[0]?.width ? pictures[0].width / pictures[0].height : 1;
+  return '<div class="sent-files">' + (pictures.length ? '<div class="sent-pictures' + (pictures.length === 1 ? ' single" style="--image-ratio:' + ratio.toFixed(4) : '') + '">' +
+    pictures.map(item => '<span><img data-image-id="' + escapeHtml(item.id) + '" alt="' + escapeHtml(item.name) + '" /></span>').join('') + '</div>' : '') +
+    files.map(fileChip).join('') + '</div>';
+}
 function messageHtml(message) {
   const busy = !!generation;
   if (message.role === 'user') {
@@ -244,7 +265,7 @@ function messageHtml(message) {
       escapeHtml(runtimeLabel) + '</p></div>';
     const draftContent = editDraft?.chatId === activeChat && editDraft.messageId === message.id
       ? editDraft.draftContent : message.content;
-    if (editingId === message.id) return '<div class="edit-area"><textarea aria-label="Edit message" maxlength="50000">' + escapeHtml(draftContent) +
+    if (editingId === message.id) return '<div class="edit-area">' + attachmentsHtml(message) + '<textarea aria-label="Edit message" maxlength="50000">' + escapeHtml(draftContent) +
       '</textarea><p class="edit-note">保存后会创建新的用户分支，原消息和后续回复都会保留。</p><div class="edit-controls"><button class="small-button" data-action="edit-cancel">取消</button><button class="small-button primary" data-action="edit-save">保存并重新生成</button></div></div>';
     const siblings = userSiblingTurns(current(), message);
     const siblingIndex = Math.max(0, siblings.findIndex(item => item.id === message.id));
@@ -254,8 +275,9 @@ function messageHtml(message) {
       (navigationBusy || siblingIndex === siblings.length - 1 ? ' disabled' : '') + '>›</button></span>' : '';
     const imageLabel = message.imageRequest
       ? '<small class="image-request-label">' + (message.imageRequest.baseId ? '修改图片' : '画新图') + '</small>' : '';
-    return '<div class="message-bubble">' + imageLabel + '<p>' + escapeHtml(message.content) + '</p></div><div class="message-actions">' +
-      action('edit', 'Edit', icons.edit, false, busy || storyMemoryBusy) + action('copy', 'Copy', icons.copy) + userVariantNav + '</div>';
+    return '<div class="message-bubble">' + imageLabel + attachmentsHtml(message) + (message.content ? '<p>' + escapeHtml(message.content) + '</p>' : '') +
+      '</div><div class="message-actions">' + action('edit', 'Edit', icons.edit, false, busy || storyMemoryBusy) +
+      action('copy', 'Copy', icons.copy, false, !message.content) + userVariantNav + '</div>';
   }
   const variant = activeAssistantVariant(message);
   const variants = Array.isArray(message.variants) && message.variants.length ? message.variants : [message];
@@ -508,7 +530,8 @@ function syncComposer() {
   $('#sendButton').setAttribute('aria-label', active ? 'Stop generation' : 'Send message');
   $('#sendButton').title = active ? 'Stop generation' : 'Send message';
   $('#sendButton').innerHTML = active ? '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" fill="currentColor" stroke="none"/></svg>' : sendIcon;
-  $('#sendButton').disabled = !active && (!!generation || !!editingId || !input.value.trim());
+  const files = pendingFiles(current());
+  $('#sendButton').disabled = !active && (!!generation || !!editingId || files.some(item => item.busy) || !input.value.trim() && !files.length);
   $('#modelButton').disabled = !!generation;
   input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 160) + 'px';
 }
@@ -522,10 +545,61 @@ function syncModel() {
 }
 // Picture mode follows the conversation: it stays on while the newest request is a picture,
 // so "remove the horns" edits it. The button overrides that for the next message only.
-const imageModeOn = chat => chat.imageMode ?? lastRequestWasImage(chat);
-const imageToEdit = chat => chat.imageFresh ? null : latestVisibleImage(chat);
+// A file added to the message is there to be read, so it also brings the chat back to text. With the button
+// on, a single added picture is the one to edit.
+const pendingFiles = chat => chat.pendingFiles || [];
+const imageModeOn = chat => chat.imageMode ?? (pendingFiles(chat).length ? false : lastRequestWasImage(chat));
+const pendingPicture = chat => pendingFiles(chat).length === 1 && isPicture(chat.pendingFiles[0].attachment) ? chat.pendingFiles[0].attachment : null;
+const imageToEdit = chat => pendingFiles(chat).length ? pendingPicture(chat) : chat.imageFresh ? null : latestVisibleImage(chat);
+function renderPendingFiles() {
+  const files = pendingFiles(current()), errors = current().fileErrors || [], strip = $('#pendingFiles');
+  strip.hidden = !files.length && !errors.length;
+  strip.innerHTML = (files.length ? '<ul>' + files.map(item => '<li data-pending-file="' + item.key + '"' + (item.busy ? ' class="busy" aria-busy="true"' : '') + '>' +
+    (item.busy ? '<span class="file-chip">' + icons.file + '<span><strong>' + escapeHtml(item.name) + '</strong><small>正在读取…</small></span></span>'
+      : isPicture(item.attachment) ? '<img data-image-id="' + escapeHtml(item.attachment.id) + '" alt="' + escapeHtml(item.name) + '" />' : fileChip(item.attachment)) +
+    '<button type="button" data-remove-file aria-label="移除 ' + escapeHtml(item.name) + '">×</button></li>').join('') + '</ul>' : '') +
+    errors.map(error => '<p role="alert">' + escapeHtml(error) + '</p>').join('');
+  mountImages(strip);
+}
+function syncPendingFiles() { renderPendingFiles(); syncImageMode(); syncComposer(); }
+async function addFiles(list) {
+  const chat = current(), files = [...list];
+  if (!files.length) return;
+  chat.pendingFiles ||= []; chat.fileErrors = [];
+  const room = Math.max(0, MAX_ATTACHMENTS - chat.pendingFiles.length);
+  if (files.length > room) chat.fileErrors.push(`一条消息最多附 ${MAX_ATTACHMENTS} 个文件，有 ${files.length - room} 个没有加入。`);
+  const added = files.slice(0, room).map(file => ({ key: uniqueId(), name: file.name || '附件', file, busy: true }));
+  chat.pendingFiles.push(...added);
+  const refresh = () => { if (current() === chat) syncPendingFiles(); };
+  refresh();
+  // One at a time: a phone can run out of memory with several large photos open.
+  for (const item of added) {
+    let problem = null;
+    try {
+      const read = await readAttachment(item.file);
+      if (!chat.pendingFiles.includes(item)) continue;
+      const { record, attachment } = stageAttachment(chat.id, read);
+      const ready = chat.pendingFiles.filter(other => other.attachment).map(other => other.attachment);
+      if (fitsOneMessage([...ready, attachment])) Object.assign(item, { record, attachment, busy: false });
+      else { closeAsset(record.id); problem = `加上它就超过一次 4 MB 的上限了：${attachment.name}`; }
+    } catch (error) { problem = error instanceof AttachmentError ? error.message : `无法读取这个文件：${item.name}`; }
+    item.file = null;
+    if (problem) {
+      chat.pendingFiles = chat.pendingFiles.filter(other => other !== item); chat.fileErrors.push(problem);
+    }
+    refresh();
+  }
+}
+function removePendingFile(key) {
+  const chat = current(), item = pendingFiles(chat).find(file => file.key === key);
+  if (!item) return;
+  chat.pendingFiles = chat.pendingFiles.filter(file => file !== item); chat.fileErrors = [];
+  if (item.record) closeAsset(item.record.id);
+  syncPendingFiles();
+}
 function syncImageMode() {
-  const chat = current(), on = imageModeOn(chat), latest = on ? latestVisibleImage(chat) : null, base = on ? imageToEdit(chat) : null;
+  const chat = current(), on = imageModeOn(chat), base = on ? imageToEdit(chat) : null;
+  const latest = on && !pendingFiles(chat).length ? latestVisibleImage(chat) : null;
   const button = $('#imageMode');
   button.setAttribute('aria-pressed', String(on)); button.disabled = !!generation;
   button.title = on ? '关闭画图，回到文字聊天' : '画图'; button.setAttribute('aria-label', button.title);
@@ -538,7 +612,7 @@ function syncImageMode() {
   const thumb = $('#imageBaseThumb');
   thumb.hidden = !base;
   if (base && thumb.dataset.imageId !== base.id) { thumb.removeAttribute('src'); thumb.dataset.imageId = base.id; }
-  if (base) void openImage(base.id).then(entry => { if (entry && thumb.dataset.imageId === base.id) thumb.src = entry.url; });
+  if (base) void openAsset(base.id).then(entry => { if (entry && thumb.dataset.imageId === base.id) thumb.src = entry.url; });
 }
 function setModelMenu(open, focus = false) {
   $('#modelMenu').classList.toggle('open', open); $('#modelButton').setAttribute('aria-expanded', String(open));
@@ -559,7 +633,7 @@ function selectChat(id) {
   activeChat = id; clearHistoricalEdit(); input.value = current().draft;
   closeRegenerateMenu(); closeRuntimeMenu(); closeStoryMenu();
   rememberActiveChat(activeChat);
-  closeSidebar(); syncModel(); syncComposer(); renderHistory(); renderConversation();
+  closeSidebar(); syncModel(); syncPendingFiles(); renderHistory(); renderConversation();
   conversation.scrollTop = current().scrollTop ?? conversation.scrollHeight;
 }
 async function newChat() {
@@ -762,27 +836,26 @@ async function generate(chat, user, existingTurn = null, existingVariant = null,
   let readerResponse, lastSaved = Date.now();
   $('#replyStatus').textContent = 'Generating reply';
   try {
-    readerResponse = await fetch('/api/chat', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: chat.model,
-        messages: contextFor(chat, user.id, runtimeAction === 'start_writing' ? 'all' : globalSettings.contextLimit, {
-          clientContinuationAnchor: runtimeAction === 'continue_incomplete' && !runtime.enabled,
-        }),
-        storyMemory: (() => {
-          const memory = applicableStoryMemory(chat, storyMemorySnapshots)?.memory;
-          return memory && hasMeaningfulStoryMemory(memory) ? memory : null;
-        })(),
-        styleReferences: styleReferenceRequestItems(styleReferences),
-        ...(regenerationReason ? { regenerationReason } : {}),
-        ...(runtime.enabled ? { storyRuntime: {
-          mode: runtime.mode, stability: storyRuntimeStability(chat), ...(runtimeAction ? { action: runtimeAction } : {}),
-        } } : {}),
-        settings,
-        apiChannel: globalSettings.apiChannel,
+    const { headers, body, notice } = await packChatRequest({
+      model: chat.model,
+      messages: contextFor(chat, user.id, runtimeAction === 'start_writing' ? 'all' : globalSettings.contextLimit, {
+        clientContinuationAnchor: runtimeAction === 'continue_incomplete' && !runtime.enabled,
       }),
-      signal: job.abort.signal,
+      storyMemory: (() => {
+        const memory = applicableStoryMemory(chat, storyMemorySnapshots)?.memory;
+        return memory && hasMeaningfulStoryMemory(memory) ? memory : null;
+      })(),
+      styleReferences: styleReferenceRequestItems(styleReferences),
+      ...(regenerationReason ? { regenerationReason } : {}),
+      ...(runtime.enabled ? { storyRuntime: {
+        mode: runtime.mode, stability: storyRuntimeStability(chat), ...(runtimeAction ? { action: runtimeAction } : {}),
+      } } : {}),
+      settings,
+      apiChannel: globalSettings.apiChannel,
     });
+    job.abort.signal.throwIfAborted();
+    if (notice) variant.notice = notice;
+    readerResponse = await fetch('/api/chat', { method: 'POST', headers, body, signal: job.abort.signal });
     if (!readerResponse.ok) {
       const payload = await readerResponse.json().catch(() => null);
       throw new Error(payload?.error?.message || '服务器请求失败，请重试。');
@@ -800,7 +873,7 @@ async function generate(chat, user, existingTurn = null, existingVariant = null,
       if (event.type === 'error') { variant.status = 'error'; variant.error = event.message; }
       if (event.type === 'done') {
         variant.status = 'complete';
-        variant.notice = event.notice;
+        variant.notice = [variant.notice, event.notice].filter(Boolean).join(' ') || null;
         variant.completionReason = event.completionReason === 'max_tokens' ? 'max_tokens' : 'complete';
         const grounding = storedWebSearchFields(event);
         if (grounding.webSources) variant.webSources = grounding.webSources;
@@ -848,7 +921,7 @@ async function generateImage(chat, user, existingTurn, existingVariant) {
   try {
     // The base was fixed when the message was sent, so retries and edited messages start from the same picture.
     const { baseId } = user.imageRequest;
-    const base = baseId ? await openImage(baseId) : null;
+    const base = baseId ? await openAsset(baseId) : null;
     if (baseId && !base) throw new Error('要修改的图片不在这台设备上，所以没有生成。可以改为画新图。');
     const result = await requestImage({
       prompt: user.content, source: base ? await sourceForEdit(base) : null, signal,
@@ -1125,29 +1198,56 @@ async function saveActiveStyleReference(chat, message) {
 }
 $('#composerForm').addEventListener('submit', async event => {
   event.preventDefault();
-  if (generation || editingId || !input.value.trim()) return;
-  const chat = current(), user = createMessage('user', input.value.trim());
+  const chat = current(), files = pendingFiles(chat), user = createMessage('user', input.value.trim());
+  if (generation || editingId || files.some(item => item.busy) || !user.content && !files.length) return;
   if (imageModeOn(chat)) {
+    if (!user.content) { toast('请写下想怎么改这张图片。'); return; }
     if (user.content.length > MAX_IMAGE_PROMPT_CHARS) { toast(`图片描述请控制在 ${MAX_IMAGE_PROMPT_CHARS} 字以内。`); return; }
+    if (files.length && !pendingPicture(chat)) { toast('画图时只能附一张图片。想让模型读文件，请先关闭画图。'); return; }
     user.imageRequest = { baseId: imageToEdit(chat)?.id ?? null };
   }
+  if (files.length) user.attachments = files.map(item => item.attachment);
+  const storing = files.length ? storeAssets(files.map(item => item.record)) : true;
+  chat.pendingFiles = []; chat.fileErrors = [];
   chat.imageMode = undefined; chat.imageFresh = false;
   const leafAssistant = visibleConversationPath(chat).filter(message => message.role === 'assistant').at(-1);
   user.parentVariantId = leafAssistant ? activeAssistantVariant(leafAssistant).id : null;
   chat.messages.push(user);
   selectUserChild(chat, user.id);
   if (!chat.demo && chat.titleInitialized === false && chat.messages.length === 1) {
-    chat.title = titleFromMessage(user.content) || formatLocalChatTitle(user.createdAt);
+    chat.title = titleFromMessage(user.content || user.attachments?.[0].name) || formatLocalChatTitle(user.createdAt);
     chat.titleInitialized = true;
   }
   chat.updatedAt = user.createdAt;
-  chat.draft = ''; input.value = ''; renderHistory(); renderConversation(true); syncComposer();
+  chat.draft = ''; input.value = ''; renderHistory(); renderConversation(true); syncPendingFiles();
+  if (!await storing) toast('附件没能存到这台设备，关闭页面后会消失。');
   await persistChat(chat); void generate(chat, user);
 });
 $('#sendButton').addEventListener('click', () => { if (generation?.chatId === activeChat) stopGeneration(); });
 input.addEventListener('input', () => { current().draft = input.value; syncComposer(); });
 // The phone composer folds when it loses focus, which would move these buttons away from under the tap.
-for (const button of [$('#imageMode'), $('#imageBaseToggle')]) button.addEventListener('mousedown', event => event.preventDefault());
+for (const control of [$('#imageMode'), $('#imageBaseToggle'), $('#attachFiles'), $('#pendingFiles')]) control.addEventListener('mousedown', event => event.preventDefault());
+$('#attachFiles').addEventListener('click', () => $('#fileInput').click());
+$('#fileInput').addEventListener('change', event => {
+  const files = [...event.target.files];
+  event.target.value = ''; void addFiles(files);
+});
+$('#pendingFiles').addEventListener('click', event => {
+  const button = event.target.closest('[data-remove-file]');
+  if (button) removePendingFile(button.closest('[data-pending-file]').dataset.pendingFile);
+});
+input.addEventListener('paste', event => {
+  const files = [...(event.clipboardData?.files || [])];
+  // Copying from Word or a web page brings a picture of the text along. Then the text is what was meant.
+  if (!files.length || event.clipboardData.getData('text/plain')) return;
+  event.preventDefault(); void addFiles(files);
+});
+const dragsFiles = event => [...(event.dataTransfer?.types || [])].includes('Files');
+$('.main-panel').addEventListener('dragover', event => { if (dragsFiles(event)) event.preventDefault(); });
+$('.main-panel').addEventListener('drop', event => {
+  if (!dragsFiles(event)) return;
+  event.preventDefault(); void addFiles(event.dataTransfer.files);
+});
 $('#imageMode').addEventListener('click', () => {
   const chat = current();
   chat.imageMode = !imageModeOn(chat); chat.imageFresh = false;
@@ -1269,7 +1369,7 @@ $('#exportBackup').addEventListener('click', async () => {
   dataTransferBusy = true; syncSettingsUi();
   try {
     const list = [...chats.values()];
-    const { images, skipped } = list.some(chat => chatImageIds(chat).length) ? await collectBackupImages(list) : { images: [], skipped: 0 };
+    const { images, skipped } = list.some(chat => chatAssetIds(chat).length) ? await collectBackupImages(list) : { images: [], skipped: 0 };
     const backup = createBackup({
       chats: list,
       images,
@@ -1278,7 +1378,7 @@ $('#exportBackup').addEventListener('click', async () => {
       theme: document.documentElement.dataset.theme,
     });
     downloadBackup(backup);
-    toast(skipped ? `Backup downloaded without ${skipped} older pictures` : 'Backup downloaded');
+    toast(skipped ? `Backup downloaded without ${skipped} older pictures or files` : 'Backup downloaded');
   } catch {
     toast('Backup could not be exported. Please try again.');
   } finally {
@@ -1313,7 +1413,7 @@ $('#backupInput').addEventListener('change', async event => {
     rememberActiveChat(activeChat);
     if (result.theme) setTheme(result.theme);
     clearHistoricalEdit(); input.value = current()?.draft || '';
-    syncModel(); renderHistory(); renderConversation(); syncComposer(); syncSettingsUi();
+    syncModel(); renderHistory(); renderConversation(); syncPendingFiles(); syncSettingsUi();
     $('#settingsDialog').close();
     toast(`Backup imported · ${result.added} added, ${result.updated} updated`);
   } catch {
@@ -1562,13 +1662,15 @@ conversation.addEventListener('click', async event => {
       if (generation || storyMemoryBusy) return;
       const editor = $('textarea', article);
       if (editDraft?.chatId === chat.id && editDraft.messageId === message.id) editDraft.draftContent = editor.value;
-      const value = (editDraft?.draftContent ?? editor.value).trim(); if (!value) return;
+      const value = (editDraft?.draftContent ?? editor.value).trim();
+      if (!value && (!message.attachments || message.imageRequest)) return;
       if (value === message.content.trim()) {
         clearHistoricalEdit(); syncComposer(); renderConversation(); break;
       }
       const revision = createMessage('user', value);
       revision.parentVariantId = message.parentVariantId ?? null;
       if (message.imageRequest) revision.imageRequest = { ...message.imageRequest };
+      if (message.attachments) revision.attachments = message.attachments;
       chat.messages.push(revision);
       if (!selectUserChild(chat, revision.id)) {
         chat.messages.pop(); toast('无法创建新的用户分支。'); return;

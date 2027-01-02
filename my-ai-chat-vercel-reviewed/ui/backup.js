@@ -1,8 +1,9 @@
 import { isPersistableModelId } from '../shared/models.js';
 import { normalizeGlobalSettings } from '../shared/settings.js';
-import { base64ToBytes, bytesToBase64, imageTypeFromBytes, validImageId } from '../shared/image.js';
-import { chatImageIds } from './state.js';
-import { loadChats, loadImageAsset, saveChats, saveImageAssets, storedChat } from './storage.js';
+import { binaryAttachmentType, TEXT_TYPE, validAsset } from '../shared/attachments.js';
+import { base64ToBytes, bytesToBase64 } from '../shared/image.js';
+import { chatAssetIds } from './state.js';
+import { loadChatAsset, loadChats, saveChatAssets, saveChats, storedChat } from './storage.js';
 import { saveGlobalSettings } from './settings.js';
 
 export const BACKUP_FORMAT = 'my-ai-chat-backup';
@@ -96,12 +97,12 @@ function interruptedCopy(chat) {
   return copy;
 }
 
-/** Pictures for a backup, from the most recently used chats first. `skipped` counts those that did not fit. */
-export async function collectBackupImages(chats, { load = loadImageAsset, limit = MAX_BACKUP_IMAGE_CHARACTERS } = {}) {
+/** Pictures and files for a backup, from the most recently used chats first. `skipped` counts those that did not fit. */
+export async function collectBackupImages(chats, { load = loadChatAsset, limit = MAX_BACKUP_IMAGE_CHARACTERS } = {}) {
   const newestFirst = [...chats].sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)));
   const images = [];
   let used = 0, skipped = 0;
-  for (const id of newestFirst.flatMap(chat => chatImageIds(chat).reverse())) {
+  for (const id of newestFirst.flatMap(chat => chatAssetIds(chat).reverse())) {
     const record = await load(id);
     if (!record) continue;
     const size = Math.ceil(record.data.byteLength / 3) * 4;
@@ -112,18 +113,19 @@ export async function collectBackupImages(chats, { load = loadImageAsset, limit 
   return { images, skipped };
 }
 
-// A damaged picture is left out instead of blocking the chats in the same file.
+// A damaged picture or file is left out instead of blocking the chats in the same backup.
+// 1400 base64 characters hold the first 1050 bytes, enough to tell every type.
 function validImages(value) {
   if (!Array.isArray(value)) return [];
   return value.filter(image => {
-    if (!isRecord(image) || !validImageId(image.id) || typeof image.data !== 'string') return false;
-    try { return imageTypeFromBytes(base64ToBytes(image.data.slice(0, 64))) === image.type; }
+    if (!isRecord(image) || !validAsset(image.id, image.type) || typeof image.data !== 'string') return false;
+    try { return (binaryAttachmentType(base64ToBytes(image.data.slice(0, 1400))) || TEXT_TYPE) === image.type; }
     catch { return false; }
   }).map(({ id, type, data }) => ({ id, type, data }));
 }
 
 function importedImageAssets(images, chats) {
-  const wanted = new Set(chats.flatMap(chatImageIds));
+  const wanted = new Set(chats.flatMap(chatAssetIds));
   return images.filter(image => wanted.has(image.id)).flatMap(({ id, type, data }) => {
     try { return [{ id, type, data: base64ToBytes(data).buffer }]; } catch { return []; }
   });
@@ -227,7 +229,7 @@ export async function importBackup(backup, dependencies = {}) {
   const localChats = await loadChats(indexedDBApi);
   const plan = planBackupMerge(localChats, normalized.chats);
   const pictures = importedImageAssets(normalized.images || [], plan.chats);
-  if (pictures.length) await saveImageAssets(pictures, indexedDBApi);
+  if (pictures.length) await saveChatAssets(pictures, indexedDBApi);
   if (plan.writes.length) await saveChats(plan.writes, indexedDBApi);
   const settings = saveGlobalSettings(normalized.settings, storage);
   return {

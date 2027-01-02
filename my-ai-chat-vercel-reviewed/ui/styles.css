@@ -264,6 +264,42 @@ svg {
 .image-mode[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-strong); }
 .image-mode:disabled { opacity: .55; cursor: default; }
 .image-mode:focus-visible, .image-base .text-button:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }
+.attach-files {
+  width: 34px; height: 34px; display: grid; flex: none; place-items: center; border: 1px solid var(--glass-border); border-radius: 50%;
+  background: var(--glass-bg-soft); color: var(--text); cursor: pointer;
+}
+.attach-files svg { width: 18px; height: 18px; }
+.attach-files:focus-visible, .pending-files button:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }
+.pending-files { margin: 0 2px 9px; }
+.pending-files ul { display: flex; gap: 10px; margin: 0; padding: 6px 6px 2px 0; overflow-x: auto; list-style: none; }
+.pending-files li { position: relative; flex: none; }
+.pending-files li.busy { opacity: .6; }
+.pending-files li > img { display: block; width: 54px; height: 54px; border-radius: 10px; object-fit: cover; background: var(--glass-bg-soft); }
+.pending-files button {
+  position: absolute; top: -6px; right: -6px; width: 22px; height: 22px; display: grid; place-items: center; padding: 0;
+  border: 1px solid var(--glass-border-strong); border-radius: 50%; background: var(--bg); color: var(--text); cursor: pointer; font-size: 15px; line-height: 1;
+}
+/* A thumb-sized target around a small cross. */
+.pending-files button::after { content: ""; position: absolute; inset: -9px; }
+.pending-files p { margin: 7px 0 0; color: #e68a8a; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+html[data-theme="light"] .pending-files p { color: #b43b3b; }
+.file-chip {
+  max-width: 220px; min-height: 54px; display: flex; align-items: center; gap: 9px; padding: 7px 14px 7px 11px;
+  border: 1px solid var(--glass-border); border-radius: 10px; background: var(--glass-bg-soft); color: var(--text); text-align: left;
+}
+.file-chip svg { width: 20px; height: 20px; flex: none; color: var(--accent-strong); }
+.file-chip > span { min-width: 0; }
+.file-chip strong { display: block; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip small { display: block; color: var(--muted); font-size: 11px; }
+.sent-files { display: grid; justify-items: start; gap: 7px; }
+.sent-files + p { margin-top: 9px; }
+.sent-files .file-chip { max-width: 100%; }
+.sent-pictures { max-width: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
+.sent-pictures span { width: 104px; height: 104px; display: block; overflow: hidden; border-radius: 10px; background: var(--glass-bg-soft); }
+.sent-pictures.single span { width: min(260px, 60vw, calc(40vh * var(--image-ratio, 1))); height: auto; aspect-ratio: var(--image-ratio, 1); }
+.sent-pictures img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.sent-pictures .image-missing { padding: 8px; color: var(--muted); font-size: 12px; white-space: normal; }
+.edit-area .sent-files { margin-bottom: 9px; }
 .image-base { display: flex; align-items: center; gap: 9px; margin: 0 2px 9px; color: var(--muted); font-size: 13px; }
 .image-base img { width: 36px; height: 36px; flex: none; border-radius: 7px; object-fit: cover; background: var(--glass-bg-soft); }
 .image-base span { min-width: 0; flex: 1; }
@@ -766,6 +802,7 @@ html[data-theme="light"] .chat-menu button.danger-text { color: #b43b3b; }
   .chat-heading > .story-runtime-control, .chat-heading > .story-panel { display: none; }
   .thinking-depth { max-width: 88px; min-height: 44px; height: 44px; }
   .image-mode { min-width: 44px; height: 44px; justify-content: center; }
+  .attach-files { width: 44px; height: 44px; }
   .image-mode[aria-pressed="false"] span { display: none; }
   .image-base .text-button { min-height: 44px; }
   .channel-switch select { max-width: 92px; min-height: 44px; padding: 0 2px 0 10px; }
@@ -834,11 +871,11 @@ html[data-theme="light"] .chat-menu button.danger-text { color: #b43b3b; }
   .code-block pre { font-size: 13px; }
   .code-head button { min-height: 38px; padding: 0 8px; margin-right: -8px; }
   /* One row while reading; tapping the box opens the full composer. */
-  .composer:not(:has(textarea:focus)):has(textarea:placeholder-shown) { display: flex; align-items: center; gap: 8px; padding: 7px; }
-  .composer:not(:has(textarea:focus)):has(textarea:placeholder-shown) .composer-actions { display: contents; }
-  .composer:not(:has(textarea:focus)):has(textarea:placeholder-shown) .composer-left { order: -1; flex: none; }
-  .composer:not(:has(textarea:focus)):has(textarea:placeholder-shown) textarea { min-width: 0; flex: 1; height: 30px !important; padding: 3px 4px; overflow: hidden; }
-  .composer:not(:has(textarea:focus)):has(textarea:placeholder-shown) :is(.thinking-control, .image-base, .image-mode span) { display: none; }
+  .composer:not(:has(textarea:focus, .pending-files:not([hidden]))):has(textarea:placeholder-shown) { display: flex; align-items: center; gap: 8px; padding: 7px; }
+  .composer:not(:has(textarea:focus, .pending-files:not([hidden]))):has(textarea:placeholder-shown) .composer-actions { display: contents; }
+  .composer:not(:has(textarea:focus, .pending-files:not([hidden]))):has(textarea:placeholder-shown) .composer-left { order: -1; flex: none; }
+  .composer:not(:has(textarea:focus, .pending-files:not([hidden]))):has(textarea:placeholder-shown) textarea { min-width: 0; flex: 1; height: 30px !important; padding: 3px 4px; overflow: hidden; }
+  .composer:not(:has(textarea:focus, .pending-files:not([hidden]))):has(textarea:placeholder-shown) :is(.thinking-control, .image-base, .image-mode span) { display: none; }
   .composer textarea:placeholder-shown { text-overflow: ellipsis; white-space: nowrap; }
 }
 

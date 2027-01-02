@@ -15,6 +15,9 @@ import {
   GOOGLE_SEARCH_TOOLS, groundingMetadataFromChunk, preferGroundingMetadata, publicGrounding,
 } from '../shared/web-search.js';
 import { InvalidApiChannelError, requestApiChannel } from '../shared/settings.js';
+import {
+  attachmentName, binaryAttachmentType, MAX_ATTACHMENT_BODY_BYTES, MAX_ATTACHMENTS, MAX_REQUEST_TEXT_CHARS, utf8Text,
+} from '../shared/attachments.js';
 import { readVertexConfig } from './vertex-auth.js';
 import { vertexChatStream } from './vertex-transport.js';
 
@@ -42,6 +45,9 @@ export const ERROR_TEXT = Object.freeze({
   BLOCKED: 'Gemini 未返回可显示的文本，或此回复被安全机制阻止。请调整问题后重试。',
   SAFETY_BLOCKED: '回复被 Gemini 安全设置阻止。',
   TRUNCATED: '回复达到输出长度限制，可继续提问。',
+  FILE_TOO_LARGE: '附件和对话加起来超过了一次请求的上限（约 4 MB）。请减少附件、换小一点的文件，或新建聊天。',
+  FILE_UNSUPPORTED: '有附件不是 Gemini 能读取的格式。请使用图片、PDF 或文本文件。',
+  FILE_REJECTED: 'Gemini 没有接受这次的附件。文件可能已加密、损坏、页数太多，或所选模型不支持。请换一个文件或模型再试。',
   OUTPUT_LIMIT: '模型在写出可见文字之前就达到了输出长度限制。请缩短问题或提高输出上限后再试；这次没有可继续的正文。',
 });
 export function clipVisibleText(text, room) {
@@ -65,14 +71,46 @@ export function classifyError(error) {
   if (error instanceof TypeError) return ['NETWORK_ERROR', 502];
   return ['SERVER_ERROR', 502];
 }
-export function validatePayload(payload, authorizedModel = modelMetadata(payload?.model)) {
+// A code thrown while reading or checking the request, and the HTTP status it gets.
+const REQUEST_ERRORS = Object.freeze({ CONTEXT_LIMIT: 413, FILE_TOO_LARGE: 413, FILE_UNSUPPORTED: 415 });
+const requestError = error => {
+  const code = Object.hasOwn(REQUEST_ERRORS, error?.message) ? error.message : 'INVALID_REQUEST';
+  return jsonError(code, REQUEST_ERRORS[code] || 400);
+};
+const OMITTED_REASONS = Object.freeze({ size: '超过了一次请求的大小上限', missing: '已经不在用户的设备上' });
+
+/** Turns the attachments of one message into Gemini parts. Each file is named, so the user can refer to it. */
+function attachmentParts(message, files, budget) {
+  const list = message.attachments;
+  if (list === undefined) return [];
+  if (!Array.isArray(list) || !list.length || list.length > MAX_ATTACHMENTS) throw new Error('INVALID_REQUEST');
+  return list.flatMap(item => {
+    if (!item || typeof item !== 'object' || typeof item.name !== 'string') throw new Error('INVALID_REQUEST');
+    const name = attachmentName(item.name);
+    if (Object.hasOwn(item, 'omitted')) {
+      if (!Object.hasOwn(OMITTED_REASONS, item.omitted) || Object.hasOwn(item, 'file')) throw new Error('INVALID_REQUEST');
+      return [{ text: `[附件“${name}”这次没有发送，因为${OMITTED_REASONS[item.omitted]}。]` }];
+    }
+    const bytes = files.get(item.file);
+    if (!bytes) throw new Error('INVALID_REQUEST');
+    files.delete(item.file);
+    const type = binaryAttachmentType(bytes);
+    if (type) return [{ text: `[附件：${name}]` }, { inlineData: { mimeType: type, data: Buffer.from(bytes).toString('base64') } }];
+    const text = utf8Text(bytes);
+    if (!text?.trim()) throw new Error('FILE_UNSUPPORTED');
+    budget.text += text.length;
+    if (budget.text > MAX_REQUEST_TEXT_CHARS) throw new Error('FILE_TOO_LARGE');
+    return [{ text: `[附件：${name}]\n${text}\n[附件结束：${name}]` }];
+  });
+}
+export function validatePayload(payload, authorizedModel = modelMetadata(payload?.model), attachedFiles = new Map()) {
   if (!payload || !authorizedModel || authorizedModel.id !== payload.model || !Array.isArray(payload.messages) || !payload.messages.length)
     throw new Error('INVALID_REQUEST');
   const allowedPayloadKeys = new Set(['model', 'messages', 'settings', 'storyMemory', 'styleReferences', 'regenerationReason', 'storyRuntime', 'apiChannel']);
   if (Object.keys(payload).some(key => !allowedPayloadKeys.has(key))) throw new Error('INVALID_REQUEST');
   if (payload.messages.length > MAX_MESSAGES) throw new Error('CONTEXT_LIMIT');
-  const ids = new Set();
-  let total = 0;
+  const ids = new Set(), files = new Map(attachedFiles), textBudget = { text: 0 };
+  let total = 0, generated = [];
   const contents = payload.messages.map((message, index) => {
     const expectedRole = index % 2 ? 'assistant' : 'user';
     const content = typeof message?.content === 'string' ? message.content : '';
@@ -80,18 +118,28 @@ export function validatePayload(payload, authorizedModel = modelMetadata(payload
       ? ASSISTANT_HISTORY_STATUSES.has(message.status)
       : message?.status === 'complete';
     if (!message || typeof message.id !== 'string' || !message.id || message.id.length > 100 || ids.has(message.id)
-      || message.role !== expectedRole || !content.trim() || !historyStatus)
+      || message.role !== expectedRole || !historyStatus
+      || !content.trim() && !(message.role === 'user' && message.attachments !== undefined))
       throw new Error('INVALID_REQUEST');
     ids.add(message.id);
     total += content.length;
     const maxContent = message.role === 'assistant' ? MAX_VISIBLE_OUTPUT_CHARS : 50000;
     if (content.length > maxContent || total > MAX_HISTORY_CHARS) throw new Error('CONTEXT_LIMIT');
-    return { role: message.role === 'assistant' ? 'model' : 'user', parts: [{ text: content }] };
+    const attached = attachmentParts(message, files, textBudget);
+    if (message.role === 'assistant') {
+      // A picture the app made goes with the next user turn, because only user turns reliably accept pictures.
+      if (attached.length) generated = [{ text: '[上一条回复里的图片，由图片工具生成]' }, ...attached];
+      return { role: 'model', parts: [{ text: content }] };
+    }
+    const parts = [...generated, ...attached, ...(content.trim() ? [{ text: content }] : [])];
+    generated = [];
+    return { role: 'user', parts };
   });
+  if (files.size) throw new Error('INVALID_REQUEST');
   const storyRuntime = validateStoryRuntimeRequest(payload.storyRuntime);
   if (storyRuntime?.action && storyRuntime.action !== 'prepare_story') {
     const actionTurn = storyRuntimeActionTurn(storyRuntime.action);
-    if (contents.at(-1)?.role === 'model') contents.push(actionTurn);
+    if (contents.at(-1)?.role === 'model') contents.push({ ...actionTurn, parts: [...generated, ...actionTurn.parts] });
     else if (storyRuntime.action === 'start_writing' && contents.at(-1)?.role === 'user') {
       contents.at(-1).parts.push(...actionTurn.parts);
     } else throw new Error('INVALID_REQUEST');
@@ -209,21 +257,41 @@ function safetyBlockedFeedback(chunk) {
     ? ` Category: ${SAFETY_LABELS[rating.category]}. Probability: ${rating.probability}.` : '';
   return ERROR_TEXT.SAFETY_BLOCKED + detail;
 }
-export async function readPayload(request, maxBytes = MAX_BODY_BYTES) {
+async function readBody(request, maxBytes, tooLarge) {
   const reader = request.body?.getReader();
   if (!reader) throw new Error('INVALID_REQUEST');
-  let bytes = 0, text = '';
-  const decoder = new TextDecoder();
+  const chunks = [];
+  let bytes = 0;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > maxBytes) { await reader.cancel(); throw new Error('CONTEXT_LIMIT'); }
-      text += decoder.decode(value, { stream: true });
+      if (bytes > maxBytes) { await reader.cancel(); throw new Error(tooLarge); }
+      chunks.push(value);
     }
-    return JSON.parse(text + decoder.decode());
+    return Buffer.concat(chunks);
   } finally { reader.releaseLock(); }
+}
+export async function readPayload(request, maxBytes = MAX_BODY_BYTES) {
+  return JSON.parse(new TextDecoder().decode(await readBody(request, maxBytes, 'CONTEXT_LIMIT')));
+}
+/** A chat with files arrives as multipart: the usual JSON in "payload", and each file as its own raw part. */
+async function readChatRequest(request) {
+  const contentType = request.headers.get('content-type') || '';
+  if (!contentType.startsWith('multipart/form-data')) return { payload: await readPayload(request), files: new Map() };
+  const body = await readBody(request, MAX_ATTACHMENT_BODY_BYTES, 'FILE_TOO_LARGE');
+  const form = await new Response(body, { headers: { 'Content-Type': contentType } }).formData();
+  const files = new Map();
+  let json = null;
+  for (const [name, value] of form) {
+    if (name === 'payload' && json === null && typeof value === 'string') json = value;
+    else if (typeof value === 'string' || files.has(name)) throw new Error('INVALID_REQUEST');
+    else files.set(name, new Uint8Array(await value.arrayBuffer()));
+  }
+  if (json === null) throw new Error('INVALID_REQUEST');
+  if (Buffer.byteLength(json) > MAX_BODY_BYTES) throw new Error('CONTEXT_LIMIT');
+  return { payload: JSON.parse(json), files };
 }
 // Server-only SDK; no caller-controlled endpoint, credentials or SDK settings.
 export async function googleStream(apiKey, params, signal) {
@@ -238,15 +306,13 @@ export async function handleChat(request, env, transport = googleStream, timeout
   const origin = request.headers.get('origin');
   if ((origin && origin !== new URL(request.url).origin) || request.headers.get('sec-fetch-site') === 'cross-site')
     return jsonError('INVALID_REQUEST', 403);
-  if (!request.headers.get('content-type')?.startsWith('application/json')) return jsonError('INVALID_REQUEST', 415);
-  let payload;
+  if (!/^(?:application\/json|multipart\/form-data)/.test(request.headers.get('content-type') || '')) return jsonError('INVALID_REQUEST', 415);
+  let payload, files;
   try {
-    payload = await readPayload(request);
+    ({ payload, files } = await readChatRequest(request));
     if (!isPersistableModelId(payload?.model)) throw new Error('INVALID_REQUEST');
   }
-  catch (error) {
-    return jsonError(error.message === 'CONTEXT_LIMIT' ? 'CONTEXT_LIMIT' : 'INVALID_REQUEST', error.message === 'CONTEXT_LIMIT' ? 413 : 400);
-  }
+  catch (error) { return requestError(error); }
   let params, authorizedModel = modelMetadata(payload.model);
   let channel;
   try { channel = requestApiChannel(payload.apiChannel); }
@@ -256,12 +322,10 @@ export async function handleChat(request, env, transport = googleStream, timeout
   }
   const vertex = channel === 'vertex';
   try {
-    if (authorizedModel) params = validatePayload(payload, authorizedModel);
+    if (authorizedModel) params = validatePayload(payload, authorizedModel, files);
     else if (vertex) return jsonError('MODEL_UNAVAILABLE', 502);
     else if (!env.GEMINI_API_KEY?.trim()) return jsonError('INVALID_REQUEST', 400);
-  } catch (error) {
-    return jsonError(error.message === 'CONTEXT_LIMIT' ? 'CONTEXT_LIMIT' : 'INVALID_REQUEST', error.message === 'CONTEXT_LIMIT' ? 413 : 400);
-  }
+  } catch (error) { return requestError(error); }
   if (vertex) {
     if (!authorizedModel) return jsonError('MODEL_UNAVAILABLE', 502);
     const vertexConfig = readVertexConfig(env);
@@ -271,12 +335,10 @@ export async function handleChat(request, env, transport = googleStream, timeout
     if (!vertex) {
       authorizedModel ||= await trustedModelMetadata(payload.model, env.GEMINI_API_KEY, catalogOptions);
       if (!authorizedModel) return jsonError('MODEL_UNAVAILABLE', 502);
-      params ||= validatePayload(payload, authorizedModel);
+      params ||= validatePayload(payload, authorizedModel, files);
     }
   } catch (error) {
-    if (error.message === 'INVALID_REQUEST' || error.message === 'CONTEXT_LIMIT') {
-      return jsonError(error.message, error.message === 'CONTEXT_LIMIT' ? 413 : 400);
-    }
+    if (error.message === 'INVALID_REQUEST' || Object.hasOwn(REQUEST_ERRORS, error.message)) return requestError(error);
     return jsonError('MODEL_UNAVAILABLE', 502);
   }
   const abort = new AbortController();
@@ -341,7 +403,8 @@ export async function handleChat(request, env, transport = googleStream, timeout
             emitDone(finishReason === 'MAX_TOKENS' ? 'max_tokens' : 'complete');
           }
         } catch (error) {
-          const code = timedOut ? 'TIMEOUT' : ['BLOCKED', 'SAFETY_BLOCKED', 'CONTEXT_LIMIT', 'OUTPUT_LIMIT', 'VERTEX_CONFIG', 'VERTEX_AUTH', 'TIMEOUT'].includes(error?.code) ? error.code : classifyError(error)[0];
+          let code = timedOut ? 'TIMEOUT' : ['BLOCKED', 'SAFETY_BLOCKED', 'CONTEXT_LIMIT', 'OUTPUT_LIMIT', 'VERTEX_CONFIG', 'VERTEX_AUTH', 'TIMEOUT'].includes(error?.code) ? error.code : classifyError(error)[0];
+          if (code === 'INVALID_REQUEST' && files.size) code = 'FILE_REJECTED';
           const safeMessage = code === 'SAFETY_BLOCKED' && error?.message?.startsWith(ERROR_TEXT.SAFETY_BLOCKED)
             ? error.message : ERROR_TEXT[code];
           if (!cancelled) emit({ type: 'error', code, message: safeMessage });

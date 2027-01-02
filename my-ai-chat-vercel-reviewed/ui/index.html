@@ -94,9 +94,14 @@
                 <span id="imageBaseLabel"></span>
                 <button class="text-button" type="button" id="imageBaseToggle"></button>
               </div>
+              <div class="pending-files" id="pendingFiles" aria-label="要发送的附件" hidden></div>
               <textarea id="messageInput" rows="1" placeholder="Message Gemini 3.1 Pro…" aria-label="Message" maxlength="50000"></textarea>
               <div class="composer-actions">
                 <div class="composer-left">
+                  <button class="attach-files" type="button" id="attachFiles" aria-label="添加图片或文件" title="添加图片或文件">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                  </button>
+                  <input id="fileInput" type="file" multiple hidden />
                   <button class="mobile-story-button" type="button" id="mobileStoryButton" aria-haspopup="dialog" aria-expanded="false">
                     <span aria-hidden="true">✦</span><span id="mobileStoryLabel">故事</span>
                   </button>

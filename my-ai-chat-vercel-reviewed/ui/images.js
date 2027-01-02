@@ -1,12 +1,13 @@
 import {
-  base64ToBytes, bytesToBase64, imageAssetPrefix, imageSizeFromBytes, imageTypeFromBytes, MAX_SOURCE_IMAGE_BYTES,
+  base64ToBytes, bytesToBase64, IMAGE_TYPES, imageAssetPrefix, imageSizeFromBytes, imageTypeFromBytes, MAX_SOURCE_IMAGE_BYTES,
 } from '../shared/image.js';
+import { fileAssetPrefix } from '../shared/attachments.js';
 import { uniqueId } from './state.js';
-import { loadImageAsset, saveImageAssets } from './storage.js';
+import { loadChatAsset, saveChatAssets } from './storage.js';
 import { consumeStream } from './stream.js';
 
 const IMAGE_STREAM = Object.freeze({ types: ['start', 'wait', 'image', 'done', 'error'], maxBuffer: 30_000_000 });
-// Pictures used in this session, by id. It also keeps a picture usable when the device refuses to store it.
+// Pictures and files used in this session, by id. It also keeps one usable when the device refuses to store it.
 const opened = new Map();
 
 function open(record) {
@@ -16,29 +17,42 @@ function open(record) {
   return entry;
 }
 
-/** The picture from this session or this device, or null when it is gone. */
-export async function openImage(id) {
+/** The picture or file from this session or this device, or null when it is gone. */
+export async function openAsset(id) {
   if (opened.has(id)) return opened.get(id);
-  const record = await loadImageAsset(id).catch(() => null);
+  const record = await loadChatAsset(id).catch(() => null);
   if (!record) return null;
   return opened.get(id) || open(record);
 }
 
-/** Keeps a new picture. `stored` is false when it will only last until the page closes. */
-export async function keepImage(chatId, { type, data }) {
-  const bytes = new Uint8Array(data);
-  const record = { id: imageAssetPrefix(chatId) + uniqueId(), type, data, createdAt: new Date().toISOString() };
-  open(record);
-  let stored = true;
-  try { await saveImageAssets([record]); } catch { stored = false; }
-  return { image: { id: record.id, type, ...(imageSizeFromBytes(bytes) || {}) }, stored };
+/** Opens a picture or file without saving it, so an attachment that is never sent leaves nothing behind. */
+export function stageAsset(chatId, { type, data }) {
+  const prefix = IMAGE_TYPES.includes(type) ? imageAssetPrefix(chatId) : fileAssetPrefix(chatId);
+  return open({ id: prefix + uniqueId(), type, data, createdAt: new Date().toISOString() }).record;
 }
 
-export function closeChatImages(chatId) {
-  for (const [id, entry] of opened) {
-    if (!id.startsWith(imageAssetPrefix(chatId))) continue;
-    URL.revokeObjectURL(entry.url);
-    opened.delete(id);
+/** False when the device refused, so the assets only last until the page closes. */
+export async function storeAssets(records) {
+  try { await saveChatAssets(records); return true; } catch { return false; }
+}
+
+export function closeAsset(id) {
+  const entry = opened.get(id);
+  if (!entry) return;
+  URL.revokeObjectURL(entry.url);
+  opened.delete(id);
+}
+
+/** Keeps a new picture. `stored` is false when it will only last until the page closes. */
+export async function keepImage(chatId, { type, data }) {
+  const record = stageAsset(chatId, { type, data });
+  const stored = await storeAssets([record]);
+  return { image: { id: record.id, type, ...(imageSizeFromBytes(new Uint8Array(data)) || {}) }, stored };
+}
+
+export function closeChatAssets(chatId) {
+  for (const id of [...opened.keys()]) {
+    if (id.startsWith(imageAssetPrefix(chatId)) || id.startsWith(fileAssetPrefix(chatId))) closeAsset(id);
   }
 }
 
@@ -47,7 +61,7 @@ export function mountImages(root) {
   for (const element of root.querySelectorAll('img[data-image-id]')) {
     const id = element.dataset.imageId;
     if (opened.has(id)) { element.src = opened.get(id).url; continue; }
-    void openImage(id).then(entry => {
+    void openAsset(id).then(entry => {
       if (entry) { element.src = entry.url; return; }
       const note = element.ownerDocument.createElement('p');
       note.className = 'image-missing'; note.textContent = '这张图片不在这台设备上。';
@@ -98,7 +112,7 @@ export async function requestImage({ prompt, source = null, signal, onStart = ()
 const EXTENSIONS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
 /** On a phone the share sheet can save straight to Photos. Elsewhere the picture downloads as a file. */
 export async function saveImageToDevice(id, { preferShare = false, nav = navigator, now = new Date() } = {}) {
-  const entry = await openImage(id);
+  const entry = await openAsset(id);
   if (!entry) return false;
   const name = `my-ai-chat-${now.toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${EXTENSIONS[entry.record.type]}`;
   if (preferShare && nav.canShare) {

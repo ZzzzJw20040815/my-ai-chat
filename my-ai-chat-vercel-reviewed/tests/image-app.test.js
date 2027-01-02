@@ -6,9 +6,9 @@ import { JSDOM } from 'jsdom';
 import { IDBFactory } from 'fake-indexeddb';
 import { base64ToBytes, bytesToBase64, IMAGE_CONTEXT_NOTE, validImageId } from '../shared/image.js';
 import { backupJson, collectBackupImages, createBackup, importBackup, parseBackupText } from '../ui/backup.js';
-import { closeChatImages } from '../ui/images.js';
-import { activeAssistantVariant, chatImageIds, contextFor, createChat, createMessage, visibleConversationPath } from '../ui/state.js';
-import { closeChatDatabase, deleteChat, loadChats, loadImageAsset, loadWallpaperAsset, saveChat, saveImageAssets, saveWallpaperAsset } from '../ui/storage.js';
+import { closeChatAssets } from '../ui/images.js';
+import { activeAssistantVariant, chatAssetIds, contextFor, createChat, createMessage, visibleConversationPath } from '../ui/state.js';
+import { closeChatDatabase, deleteChat, loadChats, loadChatAsset, loadWallpaperAsset, saveChat, saveChatAssets, saveWallpaperAsset } from '../ui/storage.js';
 import { storyMemoryConversation } from '../ui/story-memory.js';
 import { samplePng } from './image-sample.js';
 
@@ -52,8 +52,8 @@ function backend() {
     fetch: async (url, init) => {
       if (String(url).includes('/api/models')) return Response.json({ error: {} }, { status: 503 });
       if (url === '/api/credits') return balanceDown.value ? Response.json({ error: {} }, { status: 502 }) : Response.json({ balance: (5 - made.length / 100).toFixed(2) });
-      const body = JSON.parse(init.body);
-      if (url === '/api/chat') { chats.push(body); return sse([{ type: 'start' }, { type: 'delta', text: '好的。' }, { type: 'done', notice: null }]); }
+      const body = JSON.parse(init.body instanceof FormData ? init.body.get('payload') : init.body);
+      if (url === '/api/chat') { chats.push({ ...body, files: init.body instanceof FormData ? [...init.body].filter(([name]) => name !== 'payload') : [] }); return sse([{ type: 'start' }, { type: 'delta', text: '好的。' }, { type: 'done', notice: null }]); }
       assert.equal(url, '/api/image');
       images.push(body);
       if (next) { const message = next; next = null; return sse([{ type: 'start' }, { type: 'error', code: 'NO_CREDITS', message }]); }
@@ -136,7 +136,7 @@ test('each request edits the picture that is showing, through retries, versions,
 
   await closeChatDatabase();
   const chatId = (await waitFor(() => storedChat(indexedDB))).id;
-  await closeChatDatabase(); closeChatImages(chatId);
+  await closeChatDatabase(); closeChatAssets(chatId);
   await openApp(indexedDB, storage, server.fetch);
   await waitFor(() => $$('.image-reply img').length === 3 && $$('.image-reply img').every(image => image.src.startsWith('blob:')), 'saved pictures');
   $('#imageMode').click();
@@ -180,10 +180,10 @@ test('a failed edit explains itself, keeps the last good picture and can be retr
   assert.equal(server.images[2].image, server.made[0]);
 
   // Without the source picture nothing is sent, so nothing is billed.
-  const chat = await storedChat(indexedDB), last = chatImageIds(chat).at(-1);
+  const chat = await storedChat(indexedDB), last = chatAssetIds(chat).at(-1);
   const database = await new Promise((resolve, reject) => { const open = indexedDB.open('my-ai-chat'); open.onsuccess = () => resolve(open.result); open.onerror = reject; });
   await new Promise(resolve => { const change = database.transaction('assets', 'readwrite'); change.objectStore('assets').delete(last); change.oncomplete = resolve; });
-  database.close(); closeChatImages(chat.id);
+  database.close(); closeChatAssets(chat.id);
   const before = server.images.length;
   await send('换成晚上');
   assert.equal(server.images.length, before);
@@ -237,19 +237,19 @@ test('picture fields survive storage, and malformed ones are dropped', async () 
 test('deleting a chat removes its pictures and nothing else', async () => {
   const indexedDB = new IDBFactory();
   await saveChat(pictureChat('chat-a'), indexedDB); await saveChat(pictureChat('chat-b'), indexedDB);
-  await saveImageAssets([asset('image:chat-a:one', 1), asset('image:chat-a:two', 2), asset('image:chat-b:one', 3)], indexedDB);
+  await saveChatAssets([asset('image:chat-a:one', 1), asset('image:chat-a:two', 2), asset('image:chat-b:one', 3)], indexedDB);
   await saveWallpaperAsset(new Blob(['wall'], { type: 'image/png' }), indexedDB);
   await deleteChat('chat-a', indexedDB);
-  assert.equal(await loadImageAsset('image:chat-a:one', indexedDB), null);
-  assert.equal(await loadImageAsset('image:chat-a:two', indexedDB), null);
-  assert.ok(await loadImageAsset('image:chat-b:one', indexedDB));
+  assert.equal(await loadChatAsset('image:chat-a:one', indexedDB), null);
+  assert.equal(await loadChatAsset('image:chat-a:two', indexedDB), null);
+  assert.ok(await loadChatAsset('image:chat-b:one', indexedDB));
   assert.ok(await loadWallpaperAsset(indexedDB));
 });
 
 test('a backup carries its pictures, older backups still import, and bad pictures do not block chats', async () => {
   const from = new IDBFactory(), to = new IDBFactory(), chat = pictureChat(), settings = {};
-  await saveImageAssets([asset('image:chat-a:one', 9)], from);
-  const load = id => loadImageAsset(id, from);
+  await saveChatAssets([asset('image:chat-a:one', 9)], from);
+  const load = id => loadChatAsset(id, from);
   const { images, skipped } = await collectBackupImages([chat], { load });
   assert.equal(images.length, 1); assert.equal(skipped, 0);
   assert.deepEqual(await collectBackupImages([chat], { load, limit: 10 }), { images: [], skipped: 1 });
@@ -257,8 +257,8 @@ test('a backup carries its pictures, older backups still import, and bad picture
     { id: 'image:chat-a:bad', type: 'image/png', data: 'PHN2Zz4=' }, { id: 'image:other:one', type: 'image/png', data: images[0].data }], settings }));
   const result = await importBackup(parseBackupText(text), { indexedDBApi: to, storage: memoryStorage() });
   assert.equal(result.added, 1);
-  assert.deepEqual(new Uint8Array((await loadImageAsset('image:chat-a:one', to)).data), base64ToBytes(images[0].data));
-  for (const id of ['image:chat-a:bad', 'image:other:one']) assert.equal(await loadImageAsset(id, to), null);
+  assert.deepEqual(new Uint8Array((await loadChatAsset('image:chat-a:one', to)).data), base64ToBytes(images[0].data));
+  for (const id of ['image:chat-a:bad', 'image:other:one']) assert.equal(await loadChatAsset(id, to), null);
   assert.equal(await loadWallpaperAsset(to), null);
   assert.equal('images' in createBackup({ chats: [], settings }), false);
 });

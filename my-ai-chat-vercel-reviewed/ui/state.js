@@ -1,5 +1,6 @@
 import { DEFAULT_MODEL } from '../shared/models.js';
 import { isManualContinuationPrompt, manualContinuationAnchor } from '../shared/story-runtime.js';
+import { isPicture } from '../shared/attachments.js';
 import { IMAGE_CONTEXT_NOTE, storedImageFields } from '../shared/image.js';
 import { storedWebSearchFields } from '../shared/web-search.js';
 export function uniqueId(source = crypto) {
@@ -159,18 +160,20 @@ export function visibleConversationPath(chat) {
 export function visibleAssistantTurn(chat, messageId) {
   return visibleConversationPath(chat).find(message => message.role === 'assistant' && message.id === messageId) || null;
 }
-/** The picture a new request would edit: the latest one on the branch that is showing. */
+/** The picture a new request would edit: the latest one on the branch that is showing, made or uploaded. */
 export function latestVisibleImage(chat) {
-  return visibleConversationPath(chat).map(message => message.role === 'assistant' && activeAssistantVariant(message)?.image)
-    .filter(Boolean).at(-1) || null;
+  return visibleConversationPath(chat).flatMap(message => message.role === 'assistant'
+    ? activeAssistantVariant(message)?.image || [] : (message.attachments || []).filter(isPicture)).at(-1) || null;
 }
 /** True while the newest request on the branch that is showing asked for a picture. */
 export function lastRequestWasImage(chat) {
   return !!visibleConversationPath(chat).filter(message => message.role === 'user').at(-1)?.imageRequest;
 }
-export function chatImageIds(chat) {
-  return chat.messages.flatMap(message => [message, ...(message.variants || [])])
-    .map(item => item.image?.id).filter((id, index, all) => id && all.indexOf(id) === index);
+/** Every picture and file of a chat, on all its branches. */
+export function chatAssetIds(chat) {
+  const ids = chat.messages.flatMap(message => [message, ...(message.variants || [])])
+    .flatMap(item => [item.image?.id, ...(item.attachments || []).map(attachment => attachment.id)]);
+  return [...new Set(ids.filter(Boolean))];
 }
 export function removeUserDescendants(chat, userId) {
   ensureBranchLineage(chat);
@@ -210,16 +213,19 @@ const assistantBody = variant => variant?.image ? IMAGE_CONTEXT_NOTE : typeof va
 const hasAssistantBody = variant => assistantBody(variant).trim().length > 0;
 const isRetainedPartial = variant => hasAssistantBody(variant) && RETAINED_PARTIAL_STATUSES.has(variant.status);
 function contextUser(message) {
-  return { id: message.id, role: 'user', content: message.content, status: 'complete' };
+  return { id: message.id, role: 'user', content: message.content, status: 'complete',
+    ...(message.attachments?.length ? { attachments: message.attachments } : {}) };
 }
 function contextAssistant(variant, status = variant.status) {
-  return { id: variant.id, role: 'assistant', content: assistantBody(variant), status };
+  return { id: variant.id, role: 'assistant', content: assistantBody(variant), status,
+    ...(variant.image ? { attachments: [{ name: '生成的图片', ...variant.image }] } : {}) };
 }
 function appendAssistant(result, variant, status) {
   const reply = contextAssistant(variant, status);
   if (result.at(-1)?.role === 'assistant') {
     result.at(-1).content += '\n\n' + reply.content;
     result.at(-1).status = reply.status === 'complete' ? 'complete' : reply.status;
+    if (reply.attachments) result.at(-1).attachments = [...(result.at(-1).attachments || []), ...reply.attachments];
     return;
   }
   result.push(reply);
@@ -311,5 +317,5 @@ export function contextFor(chat, userId, contextLimit = 'all', options = {}) {
       if (limited[0]?.role === 'assistant') limited = limited.slice(1);
     }
   }
-  return limited.map(({ id, role, content, status }) => ({ id, role, content, status }));
+  return limited.map(({ id, role, content, status, attachments }) => ({ id, role, content, status, ...(attachments ? { attachments } : {}) }));
 }
